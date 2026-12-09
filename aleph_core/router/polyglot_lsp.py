@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import asdict, dataclass
+import importlib.util
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -883,17 +885,50 @@ def _find_tsconfig(target_paths: List[Path], repo_path: Path) -> Optional[Path]:
     return root_cfg if root_cfg.is_file() else None
 
 
+def _resolve_python_linter_cmd(tool_name: str) -> Optional[List[str]]:
+    """Resuelve un linter Python via binario en PATH o `sys.executable -m <tool_name>`."""
+    bin_path = shutil.which(tool_name)
+    if bin_path:
+        return [bin_path]
+    if importlib.util.find_spec(tool_name) is not None:
+        return [sys.executable, "-m", tool_name]
+    return None
+
+
+def _subprocess_env_with_portable_node() -> Dict[str, str]:
+    """Antepone Node.js portable de `.aleph/tools/node` para que pyright arranque de forma determinista."""
+    env = os.environ.copy()
+    portable_node = Path.home() / ".aleph" / "tools" / "node"
+    if portable_node.is_dir():
+        cur_path = env.get("PATH", "")
+        p_str = str(portable_node)
+        if p_str not in cur_path:
+            env["PATH"] = f"{p_str}{os.pathsep}{cur_path}" if cur_path else p_str
+    return env
+
+
+def _to_repo_rel_posix(raw_file: str, repo_path: Path) -> str:
+    if not raw_file:
+        return ""
+    try:
+        return Path(raw_file).resolve().relative_to(repo_path).as_posix()
+    except ValueError:
+        return str(raw_file).replace("\\", "/")
+
+
 def detect_polyglot_diagnostic_backends() -> Dict[str, Any]:
     """Detecta compiladores y analizadores reales presentes en el host sin inventar capacidades."""
-    pyright_bin = shutil.which("pyright")
-    ruff_bin = shutil.which("ruff")
+    pyright_cmd = _resolve_python_linter_cmd("pyright")
+    ruff_cmd = _resolve_python_linter_cmd("ruff")
     cargo_bin = shutil.which("cargo")
     tsc_bin = _find_tsc_binary(Path.cwd())
     go_bin = shutil.which("go")
     return {
         "python_ast": True,
-        "pyright": pyright_bin,
-        "ruff": ruff_bin,
+        "pyright": pyright_cmd is not None,
+        "pyright_cmd": pyright_cmd,
+        "ruff": ruff_cmd is not None,
+        "ruff_cmd": ruff_cmd,
         "tsc": tsc_bin,
         "cargo": cargo_bin,
         "go": go_bin,
@@ -972,41 +1007,17 @@ def run_polyglot_diagnostics(
                     )
                 )
 
-        pyright_bin = shutil.which("pyright")
-        ruff_bin = shutil.which("ruff")
-        if pyright_bin:
-            backends_used.append("pyright")
-            try:
-                proc = subprocess.run(
-                    [pyright_bin, "--outputjson", *[str(p) for p in py_files]],
-                    cwd=str(repo_path),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_sec,
-                    shell=False,
-                )
-                data = json.loads(proc.stdout or "{}")
-                for d in data.get("generalDiagnostics", []):
-                    rng = d.get("range", {}).get("start", {})
-                    diagnostics.append(
-                        DiagnosticItem(
-                            file_rel=str(d.get("file", "")),
-                            line=int(rng.get("line", 0)) + 1,
-                            col=int(rng.get("character", 0)) + 1,
-                            severity="error" if d.get("severity") == "error" else "warning",
-                            code=str(d.get("rule", "PYRIGHT")),
-                            message=str(d.get("message", "")),
-                            backend="pyright",
-                        )
-                    )
-            except Exception as exc:
-                _LOG.debug("pyright invocation skipped: %s", exc)
-        elif ruff_bin:
+        ruff_cmd = _resolve_python_linter_cmd("ruff")
+        pyright_cmd = _resolve_python_linter_cmd("pyright")
+        sub_env = _subprocess_env_with_portable_node()
+
+        if ruff_cmd is not None:
             backends_used.append("ruff")
             try:
                 proc = subprocess.run(
-                    [ruff_bin, "check", "--output-format", "json", *[str(p) for p in py_files]],
+                    [*ruff_cmd, "check", "--output-format", "json", "--no-cache", *[str(p) for p in py_files]],
                     cwd=str(repo_path),
+                    env=sub_env,
                     capture_output=True,
                     text=True,
                     timeout=timeout_sec,
@@ -1015,19 +1026,50 @@ def run_polyglot_diagnostics(
                 items = json.loads(proc.stdout or "[]")
                 for d in items:
                     loc = d.get("location", {})
+                    code_str = str(d.get("code") or "RUFF")
+                    sev = "error" if code_str.startswith(("E9", "F")) else "warning"
                     diagnostics.append(
                         DiagnosticItem(
-                            file_rel=str(d.get("filename", "")),
+                            file_rel=_to_repo_rel_posix(str(d.get("filename", "")), repo_path),
                             line=int(loc.get("row", 1)),
                             col=int(loc.get("column", 1)),
-                            severity="error",
-                            code=str(d.get("code") or "RUFF"),
+                            severity=sev,
+                            code=code_str,
                             message=str(d.get("message", "")),
                             backend="ruff",
                         )
                     )
             except Exception as exc:
                 _LOG.debug("ruff invocation skipped: %s", exc)
+
+        if pyright_cmd is not None:
+            backends_used.append("pyright")
+            try:
+                proc = subprocess.run(
+                    [*pyright_cmd, "--outputjson", *[str(p) for p in py_files]],
+                    cwd=str(repo_path),
+                    env=sub_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=max(float(timeout_sec), 25.0),
+                    shell=False,
+                )
+                data = json.loads(proc.stdout or "{}")
+                for d in data.get("generalDiagnostics", []):
+                    rng = d.get("range", {}).get("start", {})
+                    diagnostics.append(
+                        DiagnosticItem(
+                            file_rel=_to_repo_rel_posix(str(d.get("file", "")), repo_path),
+                            line=int(rng.get("line", 0)) + 1,
+                            col=int(rng.get("character", 0)) + 1,
+                            severity="error" if d.get("severity") == "error" else "warning",
+                            code=str(d.get("rule") or "PYRIGHT"),
+                            message=str(d.get("message", "")),
+                            backend="pyright",
+                        )
+                    )
+            except Exception as exc:
+                _LOG.debug("pyright invocation skipped: %s", exc)
 
     ts_files = by_lang.get("typescript", [])
     if ts_files:

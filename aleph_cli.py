@@ -1514,7 +1514,7 @@ def cmd_instinct(argv: Optional[List[str]] = None) -> int:
 
 
 def cmd_heartbeat(argv: Optional[List[str]] = None) -> int:
-    """Subcomando thin para OpenClaw run_heartbeat."""
+    """Subcomando thin para OpenClaw run_heartbeat y HeartbeatDaemonNotifier (--notify / --max-ticks)."""
     import argparse
     from aleph_core.config import get_runtime_dir
     from aleph_core.evolution.meta_harness_h2 import run_heartbeat
@@ -1524,19 +1524,35 @@ def cmd_heartbeat(argv: Optional[List[str]] = None) -> int:
     p.add_argument("--once", action="store_true")
     p.add_argument("--remote-url", default=None)
     p.add_argument("--expected-boundary-sha", default=None)
+    p.add_argument("--notify", action="store_true")
+    p.add_argument("--interval", type=float, default=60.0)
+    p.add_argument("--max-ticks", type=int, default=1)
     ns = p.parse_args(raw_args)
 
     repo_root = str(Path(__file__).resolve().parent)
     rt = Path(get_runtime_dir(repo_root))
     beads_p = str(Path(repo_root) / ".aleph" / "beads.jsonl")
     inst_p = str(rt / "instincts.db")
-    rep = run_heartbeat(
-        repo_root=repo_root,
-        remote_healthz_url=ns.remote_url,
-        expected_boundary_sha=ns.expected_boundary_sha,
-        beads_path=beads_p if Path(beads_p).is_file() else None,
-        instincts_db_path=inst_p if Path(inst_p).is_file() else None,
-    )
+    hb_kwargs = {
+        "remote_healthz_url": ns.remote_url,
+        "expected_boundary_sha": ns.expected_boundary_sha,
+        "beads_path": beads_p if Path(beads_p).is_file() else None,
+        "instincts_db_path": inst_p if Path(inst_p).is_file() else None,
+    }
+
+    if ns.notify or ns.max_ticks != 1:
+        from aleph_core.sandbox.workspace_rewind import HeartbeatDaemonNotifier
+
+        notifier = HeartbeatDaemonNotifier(repo_root=repo_root)
+        if ns.max_ticks == 1:
+            rep = notifier.check_and_notify(repo_root=repo_root, **hb_kwargs)
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+            return 0 if rep.get("status") in ("SILENT_OK", "ACTION_REQUIRED") else 1
+        reps = notifier.run_loop(repo_root=repo_root, interval_sec=ns.interval, max_ticks=ns.max_ticks, **hb_kwargs)
+        print(json.dumps({"ticks": len(reps), "reports": reps}, indent=2, ensure_ascii=False))
+        return 0
+
+    rep = run_heartbeat(repo_root=repo_root, **hb_kwargs)
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0 if rep["status"] in ("SILENT_OK", "ACTION_REQUIRED") else 1
 
@@ -1615,6 +1631,148 @@ def cmd_llm_backends() -> int:
     from aleph_core.evolution.live_proposer import detect_live_llm_backends
 
     print(json.dumps(detect_live_llm_backends(), indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_cloud(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para esquema Supabase Zero-Trust RLS, grafo bitemporal y cloud sync."""
+    import argparse
+    from aleph_core.config import get_runtime_dir
+    from aleph_core.evolution.meta_harness_h2 import GraduatedInstinctRegistry
+    from aleph_core.memory.cloud_sync import (
+        SUPABASE_ALEPH_MEMORY_SQL,
+        BitemporalMemoryGraph,
+        SupabaseCloudSyncClient,
+    )
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph cloud")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    sub.add_parser("schema")
+    ps = sub.add_parser("status")
+    ps.add_argument("--db", default=None)
+
+    pa = sub.add_parser("fact-add")
+    pa.add_argument("--entity", required=True)
+    pa.add_argument("--relation", required=True)
+    pa.add_argument("--value", required=True)
+    pa.add_argument("--confidence", type=float, default=0.85)
+    pa.add_argument("--db", default=None)
+
+    pq = sub.add_parser("fact-query")
+    pq.add_argument("--entity", default=None)
+    pq.add_argument("--relation", default=None)
+    pq.add_argument("--as-of", default=None)
+    pq.add_argument("--include-expired", action="store_true")
+    pq.add_argument("--db", default=None)
+
+    psy = sub.add_parser("sync")
+    psy.add_argument("--db", default=None)
+
+    ns = p.parse_args(raw_args)
+    if ns.subcmd == "schema":
+        print(SUPABASE_ALEPH_MEMORY_SQL)
+        return 0
+
+    repo_root = str(Path(__file__).resolve().parent)
+    client = SupabaseCloudSyncClient()
+    graph = BitemporalMemoryGraph(db_path=ns.db, repo_root=repo_root)
+
+    if ns.subcmd == "status":
+        print(json.dumps({
+            "supabase_configured": client.is_configured(),
+            "owner_id_configured": bool(client.owner_id and client.owner_id != "00000000-0000-0000-0000-000000000000"),
+            "local_bitemporal_stats": graph.get_stats(),
+        }, indent=2, ensure_ascii=False))
+        return 0
+
+    if ns.subcmd == "fact-add":
+        res = graph.assert_fact(ns.entity, ns.relation, ns.value, confidence=ns.confidence)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if ns.subcmd == "fact-query":
+        facts = graph.query_facts(
+            entity=ns.entity,
+            relation=ns.relation,
+            as_of=ns.as_of,
+            include_expired=bool(ns.include_expired),
+        )
+        print(json.dumps({"count": len(facts), "facts": facts}, indent=2, ensure_ascii=False))
+        return 0
+
+    inst_db = os.path.join(get_runtime_dir(repo_root), "instincts.db")
+    reg = GraduatedInstinctRegistry(db_path=inst_db)
+    print(json.dumps({
+        "instincts_sync": client.sync_instincts(reg),
+        "facts_sync": client.sync_temporal_facts(graph),
+    }, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_rewind(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para snapshots CAS (tracked + untracked) estilo furrow."""
+    import argparse
+    from aleph_core.sandbox.workspace_rewind import WorkspaceRewindManager
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph rewind")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    ps = sub.add_parser("save")
+    ps.add_argument("--label", default="")
+    ps.add_argument("--dir", default=".")
+    ps.add_argument("--store", default=None)
+
+    pd = sub.add_parser("diff")
+    pd.add_argument("checkpoint_id")
+    pd.add_argument("--dir", default=".")
+    pd.add_argument("--store", default=None)
+
+    pr = sub.add_parser("restore")
+    pr.add_argument("checkpoint_id")
+    pr.add_argument("--dir", default=".")
+    pr.add_argument("--store", default=None)
+
+    pl = sub.add_parser("list")
+    pl.add_argument("--store", default=None)
+
+    ns = p.parse_args(raw_args)
+    repo_root = str(Path(__file__).resolve().parent)
+    mgr = WorkspaceRewindManager(store_root=ns.store, repo_root=repo_root)
+
+    if ns.subcmd == "save":
+        print(json.dumps(mgr.create_checkpoint(str(Path(ns.dir).resolve()), label=ns.label), indent=2, ensure_ascii=False))
+        return 0
+    if ns.subcmd == "diff":
+        print(json.dumps(mgr.diff_against_checkpoint(str(Path(ns.dir).resolve()), ns.checkpoint_id), indent=2, ensure_ascii=False))
+        return 0
+    if ns.subcmd == "restore":
+        res = mgr.rewind_to_checkpoint(str(Path(ns.dir).resolve()), ns.checkpoint_id)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("exact_match") else 1
+    cps = mgr.list_checkpoints()
+    print(json.dumps({"count": len(cps), "checkpoints": cps}, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_sandbox(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para diagnóstico combinado Docker/WSL2 + linters políglotas."""
+    import argparse
+    from aleph_core.router.polyglot_lsp import detect_polyglot_diagnostic_backends
+    from aleph_core.sandbox.driver import detect_docker_backend
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph sandbox")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+    sub.add_parser("status")
+    p.parse_args(raw_args)
+
+    print(json.dumps({
+        "docker": detect_docker_backend(),
+        "linters": detect_polyglot_diagnostic_backends(),
+    }, indent=2, ensure_ascii=False))
     return 0
 
 
@@ -1738,6 +1896,12 @@ if __name__ == "__main__":
         sys.exit(cmd_lsp())
     elif cmd == "llm-backends":
         sys.exit(cmd_llm_backends())
+    elif cmd == "cloud":
+        sys.exit(cmd_cloud())
+    elif cmd == "rewind":
+        sys.exit(cmd_rewind())
+    elif cmd == "sandbox":
+        sys.exit(cmd_sandbox())
     else:
         active_cmds = (
             "seal-sync, bitacora-status, bitacora-search, bitacora-enforce, bitacora-learn, "
@@ -1745,7 +1909,7 @@ if __name__ == "__main__":
             "evolve, mcp-serve, mcp-prod-serve, mcp-http, mcp-config, mcp-client, git-gate, "
             "cleanliness, ab-eval, visual-audit, studio-status, fetch-hdri, encode-scroll, "
             "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch, harness2, rlm, "
-            "instinct, heartbeat, export-rl, lsp, llm-backends"
+            "instinct, heartbeat, export-rl, lsp, llm-backends, cloud, rewind, sandbox"
         )
         print(f"[ERROR] Unknown subcommand '{cmd}'. Active commands: {active_cmds}", file=sys.stderr)
         sys.exit(2)

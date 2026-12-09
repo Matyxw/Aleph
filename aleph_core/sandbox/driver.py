@@ -10,18 +10,164 @@ Soporta:
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import time
 import uuid
 from dataclasses import asdict, dataclass
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from aleph_core.security.aegis_shield import AegisShield
+
+_LOG = logging.getLogger(__name__)
+
+
+_WINDOWS_DRIVE_RE = re.compile(r"^([A-Za-z]):(?:[\\/](.*))?$")
+
+
+def _decode_wsl_bytes(raw: bytes) -> str:
+    """Decodifica salida de wsl.exe en Windows (UTF-16LE o UTF-8) sin bytes nulos ni BOM."""
+    if not raw:
+        return ""
+    if b"\x00" in raw:
+        return raw.decode("utf-16-le", errors="ignore").lstrip("\ufeff").replace("\x00", "")
+    return raw.decode("utf-8", errors="ignore").lstrip("\ufeff")
+
+
+def _parse_wsl_list_verbose(raw_output: Union[str, bytes]) -> List[Dict[str, Any]]:
+    """Parsea la salida de `wsl --list --verbose` preservando distro default y versión WSL."""
+    text = _decode_wsl_bytes(raw_output) if isinstance(raw_output, bytes) else raw_output
+    distros: List[Dict[str, Any]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.upper().startswith("NAME"):
+            continue
+        is_default = stripped.startswith("*")
+        if is_default:
+            stripped = stripped[1:].strip()
+        parts = stripped.split()
+        if len(parts) >= 3 and parts[-1].isdigit():
+            distros.append({
+                "name": " ".join(parts[:-2]),
+                "state": parts[-2],
+                "version": int(parts[-1]),
+                "default": is_default,
+            })
+    return distros
+
+
+def windows_path_to_wsl(raw_path: str) -> str:
+    """Traduce rutas Windows (`C:\\...`) a `/mnt/c/...` bloqueando bytes nulos y NTFS ADS."""
+    val = str(raw_path or "").strip()
+    if not val or "\x00" in val:
+        raise ValueError("WSL path cannot be empty or contain NUL bytes")
+    if val.startswith("/"):
+        norm_posix = re.sub(r"/+", "/", val.replace("\\", "/"))
+        if ":" in norm_posix:
+            raise ValueError("NTFS ADS syntax forbidden in WSL path")
+        return norm_posix
+
+    m = _WINDOWS_DRIVE_RE.match(val)
+    if m:
+        drive = m.group(1).lower()
+        rest_raw = m.group(2) or ""
+        if ":" in rest_raw:
+            raise ValueError("NTFS ADS syntax forbidden in WSL path")
+        rest = rest_raw.replace("\\", "/").strip("/")
+        return f"/mnt/{drive}/{rest}" if rest else f"/mnt/{drive}"
+
+    if ":" in val:
+        raise ValueError("NTFS ADS syntax forbidden in WSL path")
+    return val.replace("\\", "/")
+
+
+def detect_docker_backend(timeout_sec: float = 4.0) -> Dict[str, Any]:
+    """Detecta de forma honesta Docker nativo o Docker Engine dentro de WSL 2."""
+    docker_bin = shutil.which("docker")
+    if docker_bin:
+        try:
+            proc = subprocess.run(
+                [docker_bin, "info", "--format", "{{.ServerVersion}}"],
+                capture_output=True,
+                text=True,
+                timeout=timeout_sec,
+                shell=False,
+            )
+            if proc.returncode == 0:
+                return {
+                    "available": True,
+                    "backend": "native",
+                    "wsl_distro": None,
+                    "wsl_use_root": False,
+                    "server_version": proc.stdout.strip(),
+                    "isolation_tier": "DOCKER_CONTAINER",
+                    "wsl_distros_detected": [],
+                }
+        except Exception as exc:
+            _LOG.debug("Native Docker probe failed cleanly: %s", exc)
+
+    distros: List[Dict[str, Any]] = []
+    wsl_bin = shutil.which("wsl")
+    if os.name == "nt" and wsl_bin:
+        try:
+            lv = subprocess.run(
+                [wsl_bin, "--list", "--verbose"],
+                capture_output=True,
+                timeout=timeout_sec,
+                shell=False,
+            )
+            distros = _parse_wsl_list_verbose(lv.stdout + b"\n" + lv.stderr)
+        except Exception as exc:
+            _LOG.debug("WSL list probe skipped cleanly: %s", exc)
+
+        wsl2_candidates = [d for d in distros if int(d.get("version", 0)) == 2]
+        wsl2_candidates.sort(
+            key=lambda d: (
+                bool(d.get("default", False)),
+                str(d.get("state", "")).lower() == "running",
+            ),
+            reverse=True,
+        )
+        for distro in wsl2_candidates:
+            dname = str(distro.get("name", ""))
+            for use_root in (False, True):
+                prefix = [wsl_bin, "-d", dname] + (["-u", "root"] if use_root else []) + ["--"]
+                try:
+                    info_proc = subprocess.run(
+                        prefix + ["docker", "info", "--format", "{{.ServerVersion}}"],
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout_sec,
+                        shell=False,
+                    )
+                    if info_proc.returncode == 0:
+                        return {
+                            "available": True,
+                            "backend": "wsl2",
+                            "wsl_distro": dname,
+                            "wsl_use_root": use_root,
+                            "server_version": info_proc.stdout.strip(),
+                            "isolation_tier": "WSL2_DOCKER_CONTAINER",
+                            "wsl_distros_detected": distros,
+                        }
+                except Exception as exc:
+                    _LOG.debug("WSL2 Docker probe in '%s' (root=%s) failed: %s", dname, use_root, exc)
+
+    return {
+        "available": False,
+        "backend": "none",
+        "wsl_distro": None,
+        "wsl_use_root": False,
+        "server_version": None,
+        "isolation_tier": "PROCESS_WORKTREE",
+        "wsl_distros_detected": distros,
+    }
 
 
 SAFE_HOST_ENV_ALLOWLIST = frozenset({
@@ -38,7 +184,10 @@ SAFE_HOST_ENV_ALLOWLIST = frozenset({
     "LC_ALL",
 })
 
-_SECRET_ENV_KEY_RE = re.compile(r"(?:SECRET|TOKEN|API_KEY|_KEY|PASSWORD|PASSWD|CREDENTIAL|PRIVATE)", re.IGNORECASE)
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(?:SECRET|TOKEN|API_KEY|_KEY|PASSWORD|PASSWD|CREDENTIAL|PRIVATE|AUTH0_|SUPABASE_|AWS_)",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -117,9 +266,7 @@ def _build_isolated_env(
 
 
 class DockerSandboxDriver:
-    """Driver real basado en contenedores Docker efímeros con red deshabilitada y límites duros."""
-
-    isolation_tier = "DOCKER_CONTAINER"
+    """Driver endurecido basado en contenedores Docker (nativo o WSL2) con rootfs RO y sin capacidades."""
 
     def __init__(
         self,
@@ -127,72 +274,134 @@ class DockerSandboxDriver:
         cpus: str = "1.0",
         memory: str = "512m",
         pids_limit: int = 64,
+        backend: str = "auto",
+        wsl_distro: Optional[str] = None,
+        wsl_use_root: bool = False,
+        read_only_rootfs: bool = True,
+        drop_all_caps: bool = True,
+        tmpfs_size_mb: int = 128,
     ):
         self.image = image
         self.cpus = cpus
         self.memory = memory
         self.pids_limit = max(8, int(pids_limit))
+        self.read_only_rootfs = bool(read_only_rootfs)
+        self.drop_all_caps = bool(drop_all_caps)
+        self.tmpfs_size_mb = max(16, int(tmpfs_size_mb))
+
+        req_backend = str(backend or "auto").strip().lower()
+        if req_backend == "auto":
+            detected = detect_docker_backend()
+            if detected.get("backend") == "wsl2":
+                self.backend = "wsl2"
+                self.wsl_distro = wsl_distro or detected.get("wsl_distro")
+                self.wsl_use_root = bool(wsl_use_root or detected.get("wsl_use_root", False))
+            else:
+                self.backend = "native"
+                self.wsl_distro = wsl_distro
+                self.wsl_use_root = bool(wsl_use_root)
+        else:
+            self.backend = req_backend
+            self.wsl_distro = wsl_distro
+            self.wsl_use_root = bool(wsl_use_root)
+
+    @property
+    def isolation_tier(self) -> str:
+        return "WSL2_DOCKER_CONTAINER" if self.backend == "wsl2" else "DOCKER_CONTAINER"
 
     @staticmethod
     def is_available() -> bool:
-        if not shutil.which("docker"):
-            return False
-        try:
-            proc = subprocess.run(["docker", "info"], capture_output=True, timeout=4)
-            return proc.returncode == 0
-        except Exception:
-            return False
+        return bool(detect_docker_backend().get("available", False))
+
+    def _docker_cmd_prefix(self) -> List[str]:
+        if self.backend == "wsl2":
+            distro = str(self.wsl_distro or "Ubuntu")
+            prefix = ["wsl", "-d", distro]
+            if self.wsl_use_root:
+                prefix.extend(["-u", "root"])
+            prefix.extend(["--", "docker"])
+            return prefix
+        return ["docker"]
 
     def build_docker_command(
         self,
-        worktree_dir: Path,
+        container_name: Union[str, Path],
+        worktree_dir: Union[str, Path, Sequence[str]],
         command: Union[str, Sequence[str]],
-        container_name: str,
         env_allowlist: Optional[Dict[str, str]] = None,
     ) -> List[str]:
-        cmd_list: List[str] = [
-            "docker",
+        cname = str(container_name)
+        wt_str = str(worktree_dir)
+        wt_resolved = str(Path(wt_str).resolve()) if not wt_str.startswith("/mnt/") else wt_str
+        mount_src = windows_path_to_wsl(wt_resolved) if self.backend == "wsl2" else wt_resolved
+
+        cmd_list: List[str] = self._docker_cmd_prefix() + [
             "run",
             "--rm",
             "--name",
-            container_name,
+            cname,
             "--network",
             "none",
+        ]
+        if self.read_only_rootfs:
+            cmd_list.extend([
+                "--read-only",
+                "--tmpfs",
+                f"/tmp:rw,noexec,nosuid,size={self.tmpfs_size_mb}m",
+            ])
+        if self.drop_all_caps:
+            cmd_list.extend([
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges:true",
+            ])
+        cmd_list.extend([
             "--cpus",
-            self.cpus,
+            str(self.cpus),
             "--memory",
-            self.memory,
+            str(self.memory),
             "--pids-limit",
             str(self.pids_limit),
-            "--security-opt",
-            "no-new-privileges",
+            "-e",
+            "HOME=/tmp",
+            "-e",
+            "TMPDIR=/tmp",
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
             "-e",
             "PYTHONUNBUFFERED=1",
             "-e",
-            "HOME=/workspace/.sandbox_home",
-            "-e",
-            "TMP=/workspace/.sandbox_tmp",
-            "-e",
-            "TEMP=/workspace/.sandbox_tmp",
-        ]
+            "ALEPH_RUNTIME_DIR=/tmp/aleph_runtime",
+        ])
         if isinstance(env_allowlist, dict):
             for k, v in sorted(env_allowlist.items()):
                 if not _SECRET_ENV_KEY_RE.search(str(k)):
                     cmd_list.extend(["-e", f"{k}={v}"])
+
+        cmd_str = command if isinstance(command, str) else " ".join(shlex.quote(str(x)) for x in command)
         cmd_list.extend([
             "-v",
-            f"{Path(worktree_dir).resolve()}:/workspace:rw",
+            f"{mount_src}:/workspace:rw",
             "-w",
             "/workspace",
             self.image,
+            "sh",
+            "-c",
+            cmd_str,
         ])
-        if isinstance(command, str):
-            cmd_list.extend(["/bin/sh", "-lc", command])
-        else:
-            cmd_list.extend(str(c) for c in command)
         return cmd_list
+
+    def _cleanup_container(self, container_name: str) -> None:
+        try:
+            subprocess.run(
+                self._docker_cmd_prefix() + ["rm", "-f", container_name],
+                capture_output=True,
+                timeout=5,
+                shell=False,
+            )
+        except Exception as exc:
+            _LOG.debug("Docker container cleanup (%s) skipped: %s", container_name, exc)
 
     def execute(
         self,
@@ -244,6 +453,7 @@ class DockerSandboxDriver:
                     capture_output=True,
                     text=True,
                     check=True,
+                    shell=False,
                 )
             else:
                 shutil.copytree(repo_path, wt_dir)
@@ -256,9 +466,9 @@ class DockerSandboxDriver:
                     fp.parent.mkdir(parents=True, exist_ok=True)
                     fp.write_text(content, encoding="utf-8")
 
-            docker_cmd = self.build_docker_command(wt_dir, command, container_name, env_allowlist=env_allowlist)
+            docker_cmd = self.build_docker_command(container_name, wt_dir, command, env_allowlist=env_allowlist)
             try:
-                proc = subprocess.run(docker_cmd, capture_output=True, text=True, timeout=timeout_sec)
+                proc = subprocess.run(docker_cmd, capture_output=True, text=True, timeout=timeout_sec, shell=False)
                 rc = proc.returncode
                 stdout = proc.stdout or ""
                 stderr = proc.stderr or ""
@@ -267,18 +477,19 @@ class DockerSandboxDriver:
                 rc = 124
                 stdout = exc.stdout.decode("utf-8", errors="ignore") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
                 stderr = exc.stderr.decode("utf-8", errors="ignore") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-                subprocess.run(["docker", "kill", container_name], capture_output=True, timeout=5)
+                self._cleanup_container(container_name)
                 killed = 1
             cas_digest = _hash_workspace_cas(wt_dir)
         finally:
-            subprocess.run(["docker", "rm", "-f", container_name], capture_output=True, timeout=5)
+            self._cleanup_container(container_name)
             if has_git and wt_dir.exists():
                 subprocess.run(
                     ["git", "-C", str(repo_path), "worktree", "remove", "--force", str(wt_dir)],
                     capture_output=True,
                     text=True,
+                    shell=False,
                 )
-                subprocess.run(["git", "-C", str(repo_path), "worktree", "prune"], capture_output=True, text=True)
+                subprocess.run(["git", "-C", str(repo_path), "worktree", "prune"], capture_output=True, text=True, shell=False)
             shutil.rmtree(wt_parent, ignore_errors=True)
 
         return SandboxResult(
@@ -446,22 +657,35 @@ class IsolatedWorktreeProcessDriver:
 
 
 def probe_sandbox_environment() -> Dict[str, Any]:
-    docker_ok = DockerSandboxDriver.is_available()
+    docker_info = detect_docker_backend()
+    docker_ok = bool(docker_info.get("available", False))
     return {
         "docker_available": docker_ok,
+        "docker_backend": docker_info.get("backend", "none"),
+        "wsl_distro": docker_info.get("wsl_distro"),
+        "wsl_distros_detected": docker_info.get("wsl_distros_detected", []),
         "wsl_available": bool(shutil.which("wsl")),
         "git_available": bool(shutil.which("git")),
         "taskkill_available": bool(shutil.which("taskkill")),
-        "default_isolation_tier": "DOCKER_CONTAINER" if docker_ok else "PROCESS_WORKTREE",
+        "default_isolation_tier": str(docker_info.get("isolation_tier", "PROCESS_WORKTREE")),
     }
 
 
 def create_sandbox_driver(mode: str = "auto", **kwargs: Any) -> Union[DockerSandboxDriver, IsolatedWorktreeProcessDriver]:
     m = str(mode or "auto").strip().lower()
     if m == "docker":
-        if not DockerSandboxDriver.is_available():
+        info = detect_docker_backend()
+        if not info.get("available"):
             raise RuntimeError("Requested sandbox mode 'docker', but Docker daemon is not running")
+        kwargs.setdefault("backend", info.get("backend", "native"))
+        kwargs.setdefault("wsl_distro", info.get("wsl_distro"))
+        kwargs.setdefault("wsl_use_root", bool(info.get("wsl_use_root", False)))
         return DockerSandboxDriver(**kwargs)
-    if m == "auto" and DockerSandboxDriver.is_available():
-        return DockerSandboxDriver(**kwargs)
+    if m == "auto":
+        info = detect_docker_backend()
+        if info.get("available"):
+            kwargs.setdefault("backend", info.get("backend", "native"))
+            kwargs.setdefault("wsl_distro", info.get("wsl_distro"))
+            kwargs.setdefault("wsl_use_root", bool(info.get("wsl_use_root", False)))
+            return DockerSandboxDriver(**kwargs)
     return IsolatedWorktreeProcessDriver()

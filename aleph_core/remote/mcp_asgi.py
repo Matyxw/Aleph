@@ -356,7 +356,15 @@ def create_remote_mcp_app(config: Optional[RemoteMCPConfig] = None, mcp_server: 
         return {"Vary": "Origin"}
 
     async def healthz(_req: Request) -> JSONResponse:
-        return JSONResponse({"status": "ok"})
+        cloud_ok = bool(
+            (os.environ.get("ALEPH_SUPABASE_URL") or os.environ.get("SUPABASE_URL") or "").strip()
+            and (
+                os.environ.get("ALEPH_SUPABASE_KEY")
+                or os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+                or ""
+            ).strip()
+        )
+        return JSONResponse({"status": "ok", "cloud_sync_configured": cloud_ok})
 
     async def protected_resource_metadata(_req: Request) -> JSONResponse:
         return JSONResponse(

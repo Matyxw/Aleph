@@ -124,7 +124,9 @@ class TestMCPRemoteSecuritySpec2026(unittest.TestCase):
 
         hz = self.client.get("/healthz")
         self.assertEqual(hz.status_code, 200)
-        self.assertEqual(hz.json(), {"status": "ok"})
+        hz_body = hz.json()
+        self.assertEqual(hz_body.get("status"), "ok")
+        self.assertIsInstance(hz_body.get("cloud_sync_configured"), bool)
 
     def test_2_missing_or_invalid_token_returns_401_with_resource_metadata(self):
         rpc = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
