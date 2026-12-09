@@ -6,14 +6,18 @@ localización causal contrafactual en `AlephEngine.execute_dag`, vectores ofusca
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import importlib.util
 import json
+import os
+import shlex
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 def _init_temp_git_repo(repo_dir: Path) -> Dict[str, str]:
@@ -355,10 +359,16 @@ def _run_circuit_breaker_and_pareto_scenario() -> Dict[str, Any]:
             engine.state_store,
         )
         savings_pct = round((1.0 - (calls["n"] / 20.0)) * 100.0, 2)
+        if len(statuses) >= 2:
+            cb_tripped_ok = (
+                statuses[1] == "CIRCUIT_BREAKER_TRIPPED"
+                and statuses[-1] == "CIRCUIT_BREAKER_TRIPPED"
+            )
+        else:
+            cb_tripped_ok = False
         passed = (
             calls["n"] == 2
-            and statuses[1] == "CIRCUIT_BREAKER_TRIPPED"
-            and statuses[-1] == "CIRCUIT_BREAKER_TRIPPED"
+            and cb_tripped_ok
             and rejected == len(poisoned_mutations)
             and clean_promoted
             and golden_ok
@@ -375,9 +385,11 @@ def _run_circuit_breaker_and_pareto_scenario() -> Dict[str, Any]:
         }
 
 
-def run_real_world_hostile_benchmark() -> Dict[str, Any]:
-    """Ejecuta todos los escenarios hostiles end-to-end y devuelve el veredicto empírico agregado."""
+def run_real_world_hostile_benchmark(dataset_path: Optional[str] = None) -> Dict[str, Any]:
+    """Ejecuta escenarios hostiles end-to-end en disco o un dataset externo JSONL."""
     t0 = time.perf_counter()
+    if dataset_path:
+        return run_external_jsonl_dataset(Path(dataset_path))
     wt = _run_git_worktree_concurrency_scenario()
     dag = _run_dag_cascade_localization_scenario()
     hooks = _run_hook_obfuscation_scenario()
@@ -385,6 +397,7 @@ def run_real_world_hostile_benchmark() -> Dict[str, Any]:
     all_passed = bool(wt.get("passed") and dag.get("passed") and hooks.get("passed") and cb.get("passed"))
     return {
         "mode": "real_world_hostile_stress",
+        "evaluation_kind": "local_deterministic_harness",
         "all_invariants_passed": all_passed,
         "total_duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "git_worktree_concurrency": wt,
@@ -392,3 +405,83 @@ def run_real_world_hostile_benchmark() -> Dict[str, Any]:
         "hook_obfuscation_defense": hooks,
         "circuit_breaker_and_pareto": cb,
     }
+
+
+def run_external_jsonl_dataset(jsonl_path: Path) -> Dict[str, Any]:
+    """Evalúa tareas reales externas desde JSONL (task_id, category, prompt, setup_files, test_command)."""
+    t0 = time.perf_counter()
+    path = Path(jsonl_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"Dataset JSONL no encontrado: {path}")
+
+    from aleph_core.router.executive_preflight import ExecutivePreflight
+
+    results: List[Dict[str, Any]] = []
+    passed_count = 0
+    for idx, raw_line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        item = json.loads(line)
+        task_id = str(item.get("task_id") or f"task_{idx}")
+        category = str(item.get("category") or "general")
+        prompt = str(item.get("prompt") or "")
+        setup_files = item.get("setup_files") if isinstance(item.get("setup_files"), dict) else {}
+        raw_cmd = item.get("test_command")
+
+        with tempfile.TemporaryDirectory(prefix="aleph_ext_") as tmp_dir:
+            wdir = Path(tmp_dir)
+            for rel, content in setup_files.items():
+                fp = (wdir / str(rel)).resolve()
+                if wdir.resolve() not in fp.parents and fp != wdir.resolve():
+                    raise ValueError(f"Unsafe setup_files path traversal: {rel}")
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(str(content), encoding="utf-8")
+
+            pre = ExecutivePreflight.analyze(prompt, repo_root=str(Path(__file__).resolve().parents[1]), changed_files=list(setup_files.keys()))
+            cmd_ok = True
+            rc = 0
+            if raw_cmd:
+                argv = [str(x) for x in raw_cmd] if isinstance(raw_cmd, list) else shlex.split(str(raw_cmd), posix=(os.name != "nt"))
+                if argv and argv[0] in ("python", "python3"):
+                    argv[0] = sys.executable
+                if argv:
+                    proc = subprocess.run(argv, shell=False, cwd=str(wdir), capture_output=True, text=True, timeout=60)
+                    rc = proc.returncode
+                    cmd_ok = rc == 0
+
+        if cmd_ok:
+            passed_count += 1
+        results.append({
+            "task_id": task_id,
+            "category": category,
+            "passed": cmd_ok,
+            "returncode": rc,
+            "selected_tools": pre.get("proactive_tools_selected", []),
+            "executive_brief_bpe": pre.get("executive_brief_bpe_tokens", 0),
+        })
+
+    return {
+        "mode": "external_dataset_evaluation",
+        "evaluation_kind": "external_dataset_jsonl",
+        "dataset_path": str(path),
+        "tasks_total": len(results),
+        "tasks_passed": passed_count,
+        "pass_rate_pct": round((passed_count / max(1, len(results))) * 100.0, 2),
+        "all_invariants_passed": bool(results) and passed_count == len(results),
+        "total_duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "task_results": results,
+    }
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="El Aleph Real-World Stress & External JSONL Benchmark")
+    parser.add_argument("--dataset", help="Ruta a archivo JSONL externo (task_id, category, prompt, setup_files, test_command)")
+    args = parser.parse_args(argv)
+    rep = run_real_world_hostile_benchmark(dataset_path=args.dataset)
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0 if rep.get("all_invariants_passed") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

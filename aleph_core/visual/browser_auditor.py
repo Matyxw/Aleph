@@ -331,9 +331,12 @@ class VisualBrowserAuditor:
         return f"http://127.0.0.1:{int(httpd.server_address[1])}/{entry_file}", httpd
 
     def audit(self, path_or_url: str = "", html_content: Optional[str] = None, output_root: Optional[str] = None, timeout_ms: int = 15000, capture_scroll_storyboard: bool = True) -> VisualAuditReport:
+        from aleph_core.config import get_runtime_dir
+
         stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d_%H%M%S")
         audit_id = f"va_{stamp}_{uuid.uuid4().hex[:6]}"
-        shot_dir = os.path.abspath(os.path.join(output_root or os.path.join(self.repo_root, ".aleph", "runtime", "visual_audits"), audit_id))
+        base_out = output_root or os.path.join(get_runtime_dir(self.repo_root), "visual_audits")
+        shot_dir = os.path.abspath(os.path.join(base_out, audit_id))
         os.makedirs(shot_dir, exist_ok=True)
         url, httpd, tmp_dir = self._prepare_target(path_or_url, html_content)
         try:

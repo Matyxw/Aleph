@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import logging
 import math
 import os
 import secrets
@@ -14,6 +15,8 @@ import uuid
 import zlib
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_LOG = logging.getLogger(__name__)
 
 
 def _paeth(a: int, b: int, c: int) -> int:
@@ -155,8 +158,9 @@ class VisualEvolutionEngine:
         if db_path:
             self.db_path = os.path.abspath(db_path)
         else:
+            from aleph_core.config import get_runtime_dir
             root = os.path.abspath(repo_root) if repo_root else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-            self.db_path = os.path.join(root, ".aleph", "runtime", "visual_evolution.db")
+            self.db_path = os.path.join(get_runtime_dir(root), "visual_evolution.db")
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._init_schema()
 
@@ -186,40 +190,81 @@ class VisualEvolutionEngine:
     def _state_hash(row: Optional[Dict[str, Any]]) -> str:
         return hashlib.sha256(json.dumps(row or {}, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
-    def record_pairwise_match(self, design_mode: str, visual_paradigm: str, candidate_a: Dict[str, Any], candidate_b: Dict[str, Any], verdict_ab: str, verdict_ba: str) -> Dict[str, Any]:
-        """Registra duelo ciego AB + BA, neutraliza sesgo posicional y actualiza Elo/BT."""
-        v_ab, v_ba = str(verdict_ab or "tie").strip(), str(verdict_ba or "tie").strip()
-        bias_detected = v_ab != v_ba
-        resolved = "tie" if bias_detected else v_ab
+    def record_pairwise_match(
+        self,
+        design_mode: str,
+        visual_paradigm: str,
+        candidate_a: Dict[str, Any],
+        candidate_b: Dict[str, Any],
+        verdict_ab: str,
+        verdict_ba: str,
+    ) -> Dict[str, Any]:
+        """Registra duelo ciego AB + BA, neutraliza sesgo posicional y actualiza Elo/Bradley-Terry."""
+        verdict_forward = str(verdict_ab or "tie").strip()
+        verdict_reverse = str(verdict_ba or "tie").strip()
+        bias_detected = verdict_forward != verdict_reverse
+        resolved_winner = "tie" if bias_detected else verdict_forward
+
         niche_key = f"{design_mode}::{visual_paradigm}"
-        id_a, id_b = str(candidate_a.get("genome_id") or "cand_a"), str(candidate_b.get("genome_id") or "cand_b")
-        elo_a, elo_b = float(candidate_a.get("elo_rating", 1200.0)), float(candidate_b.get("elo_rating", 1200.0))
-        exp_a = 1.0 / (1.0 + 10.0 ** ((elo_b - elo_a) / 400.0))
-        score_a = 1.0 if resolved == "A" else 0.0 if resolved == "B" else 0.5
-        new_elo_a = round(elo_a + 32.0 * (score_a - exp_a), 2)
-        new_elo_b = round(elo_b + 32.0 * ((1.0 - score_a) - (1.0 - exp_a)), 2)
+        cand_a_id = str(candidate_a.get("genome_id") or "cand_a")
+        cand_b_id = str(candidate_b.get("genome_id") or "cand_b")
+        elo_a = float(candidate_a.get("elo_rating", 1200.0))
+        elo_b = float(candidate_b.get("elo_rating", 1200.0))
+
+        expected_a = 1.0 / (1.0 + 10.0 ** ((elo_b - elo_a) / 400.0))
+        actual_a = 1.0 if resolved_winner == "A" else (0.0 if resolved_winner == "B" else 0.5)
+        new_elo_a = round(elo_a + 32.0 * (actual_a - expected_a), 2)
+        new_elo_b = round(elo_b + 32.0 * ((1.0 - actual_a) - (1.0 - expected_a)), 2)
         bt_a = round(10.0 ** ((new_elo_a - 1200.0) / 400.0), 4)
         bt_b = round(10.0 ** ((new_elo_b - 1200.0) / 400.0), 4)
-        now = _dt.datetime.now(_dt.timezone.utc).isoformat()
+
+        created_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
         match_id = f"pm_{uuid.uuid4().hex[:10]}"
 
         conn = self._connect()
         try:
-            conn.execute("INSERT INTO pairwise_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (match_id, design_mode, visual_paradigm, id_a, id_b, v_ab, v_ba, resolved, 1 if bias_detected else 0, now))
+            conn.execute(
+                "INSERT INTO pairwise_matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    match_id,
+                    design_mode,
+                    visual_paradigm,
+                    cand_a_id,
+                    cand_b_id,
+                    verdict_forward,
+                    verdict_reverse,
+                    resolved_winner,
+                    1 if bias_detected else 0,
+                    created_at,
+                ),
+            )
             conn.commit()
         finally:
             conn.close()
 
-        snapshot_id, promoted_id = None, None
-        if resolved in ("A", "B"):
-            winner = dict(candidate_a if resolved == "A" else candidate_b)
-            winner["elo_rating"] = new_elo_a if resolved == "A" else new_elo_b
-            winner["bradley_terry_strength"] = bt_a if resolved == "A" else bt_b
+        snapshot_id: Optional[str] = None
+        promoted_id: Optional[str] = None
+        if resolved_winner in ("A", "B"):
+            winner = dict(candidate_a if resolved_winner == "A" else candidate_b)
+            winner["elo_rating"] = new_elo_a if resolved_winner == "A" else new_elo_b
+            winner["bradley_terry_strength"] = bt_a if resolved_winner == "A" else bt_b
             if self._gate_ok(winner):
                 promo = self.promote_champion(design_mode, visual_paradigm, winner)
-                snapshot_id, promoted_id = promo.get("snapshot_id"), winner.get("genome_id")
+                snapshot_id = promo.get("snapshot_id")
+                promoted_id = winner.get("genome_id")
 
-        return {"match_id": match_id, "niche_key": niche_key, "position_bias_detected": bias_detected, "resolved_winner": resolved, "elo_a": new_elo_a, "elo_b": new_elo_b, "bradley_terry_a": bt_a, "bradley_terry_b": bt_b, "promoted_genome_id": promoted_id, "snapshot_id": snapshot_id}
+        return {
+            "match_id": match_id,
+            "niche_key": niche_key,
+            "position_bias_detected": bias_detected,
+            "resolved_winner": resolved_winner,
+            "elo_a": new_elo_a,
+            "elo_b": new_elo_b,
+            "bradley_terry_a": bt_a,
+            "bradley_terry_b": bt_b,
+            "promoted_genome_id": promoted_id,
+            "snapshot_id": snapshot_id,
+        }
 
     def promote_champion(self, design_mode: str, visual_paradigm: str, candidate: Dict[str, Any]) -> Dict[str, Any]:
         """Promueve campeón a su celda MAP-Elites guardando snapshot pre/post SHA-256."""
@@ -283,57 +328,124 @@ class VisualEvolutionEngine:
             conn.close()
 
 
-def recall_elite_genes(design_mode: str, limit: int = 2, repo_root: Optional[str] = None, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Recall ultra-rápido (< 5 ms) sin overhead si no existe DB."""
+def recall_elite_genes(
+    design_mode: str,
+    limit: int = 2,
+    repo_root: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Recall rápido (< 5 ms) de genes élite desde SQLite; retorna [] si la DB no existe."""
     if db_path:
         target = db_path
     else:
+        from aleph_core.config import get_runtime_dir
         root = os.path.abspath(repo_root) if repo_root else os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-        target = os.path.join(root, ".aleph", "runtime", "visual_evolution.db")
+        target = os.path.join(get_runtime_dir(root), "visual_evolution.db")
     if not os.path.isfile(target):
         return []
     conn = sqlite3.connect(target, timeout=1.0)
     try:
-        rows = conn.execute("SELECT genome_id, visual_paradigm, elo_rating, perceptual_score, winning_patterns_json FROM visual_genome_niches WHERE design_mode = ? ORDER BY elo_rating DESC LIMIT ?", (str(design_mode), max(1, int(limit)))).fetchall()
-        return [{"genome_id": str(r[0]), "visual_paradigm": str(r[1]), "elo_rating": float(r[2]), "perceptual_score": float(r[3]), "winning_patterns": json.loads(str(r[4] or "[]"))} for r in rows]
+        rows = conn.execute(
+            "SELECT genome_id, visual_paradigm, elo_rating, perceptual_score, winning_patterns_json "
+            "FROM visual_genome_niches WHERE design_mode = ? ORDER BY elo_rating DESC LIMIT ?",
+            (str(design_mode), max(1, int(limit))),
+        ).fetchall()
+        return [
+            {
+                "genome_id": str(r[0]),
+                "visual_paradigm": str(r[1]),
+                "elo_rating": float(r[2]),
+                "perceptual_score": float(r[3]),
+                "winning_patterns": json.loads(str(r[4] or "[]")),
+            }
+            for r in rows
+        ]
     except Exception as exc:
-        _ = exc
+        _LOG.debug("recall_elite_genes skipped: %s", exc)
         return []
     finally:
         conn.close()
 
 
+def _frame_luminance_grid(png_path: str) -> List[float]:
+    _, _, rgb_pixels = _decode_png_grid(png_path, 48, 30)
+    return [(0.299 * r + 0.587 * g + 0.114 * b) / 255.0 for r, g, b in rgb_pixels]
+
+
 def compute_filmstrip_motion_metrics(frame_paths: List[str]) -> Dict[str, Any]:
-    """Mide delta medio entre frames temporales para detectar scroll o canvas congelados."""
-    if frame_paths is None or len(frame_paths) < 2:
+    """Mide la diferencia de luminancia entre frames consecutivos para detectar scroll o canvas congelados."""
+    if not frame_paths or len(frame_paths) < 2:
         return {"frame_delta_mean": 0.0, "motion_continuity_score": 0.0, "frames_analyzed": 0}
-    grids: List[List[float]] = [[(0.299 * r + 0.587 * g + 0.114 * b) / 255.0 for r, g, b in _decode_png_grid(str(p), 48, 30)[2]] for p in frame_paths if os.path.isfile(str(p))]
-    if len(grids) < 2:
-        return {"frame_delta_mean": 0.0, "motion_continuity_score": 0.0, "frames_analyzed": len(grids)}
-    deltas = [sum(abs(grids[i][j] - grids[i - 1][j]) for j in range(min(len(grids[i - 1]), len(grids[i])))) / max(1, min(len(grids[i - 1]), len(grids[i]))) for i in range(1, len(grids))]
-    mean_d = round(sum(deltas) / max(1, len(deltas)), 4)
-    continuity = round(min(100.0, (sum(1 for d in deltas if d > 0.008) / max(1, len(deltas))) * 65.0 + min(1.0, mean_d / 0.12) * 35.0), 2)
-    return {"frame_delta_mean": mean_d, "motion_continuity_score": continuity, "frames_analyzed": len(grids)}
+
+    luma_grids: List[List[float]] = []
+    for raw_path in frame_paths:
+        path_str = str(raw_path)
+        if os.path.isfile(path_str):
+            luma_grids.append(_frame_luminance_grid(path_str))
+
+    if len(luma_grids) < 2:
+        return {"frame_delta_mean": 0.0, "motion_continuity_score": 0.0, "frames_analyzed": len(luma_grids)}
+
+    frame_deltas: List[float] = []
+    for idx in range(1, len(luma_grids)):
+        prev_grid = luma_grids[idx - 1]
+        curr_grid = luma_grids[idx]
+        pixel_count = min(len(prev_grid), len(curr_grid))
+        if pixel_count <= 0:
+            frame_deltas.append(0.0)
+            continue
+        abs_diff_sum = sum(abs(curr_grid[j] - prev_grid[j]) for j in range(pixel_count))
+        frame_deltas.append(abs_diff_sum / pixel_count)
+
+    mean_delta = round(sum(frame_deltas) / len(frame_deltas), 4)
+    active_ratio = sum(1 for delta in frame_deltas if delta > 0.008) / len(frame_deltas)
+    continuity = round(min(100.0, active_ratio * 65.0 + min(1.0, mean_delta / 0.12) * 35.0), 2)
+    return {
+        "frame_delta_mean": mean_delta,
+        "motion_continuity_score": continuity,
+        "frames_analyzed": len(luma_grids),
+    }
+
+
+def _copy_blind_candidates(srcs: List[str], out_dir: str, prefix: str) -> List[str]:
+    copied_paths: List[str] = []
+    for idx, src in enumerate(srcs, start=1):
+        src_str = str(src)
+        if not os.path.isfile(src_str):
+            continue
+        ext = os.path.splitext(src_str)[1] or ".png"
+        dst = os.path.join(out_dir, f"{prefix}_{idx:02d}{ext}")
+        shutil.copy2(src_str, dst)
+        copied_paths.append(dst)
+    return copied_paths
+
 
 def prepare_blind_pair(cand_a_imgs: List[str], cand_b_imgs: List[str], out_dir: str) -> Dict[str, Any]:
-    """Anonimiza pares A/B como cand_alpha y cand_beta para evaluación AB/BA ciega."""
+    """Anonimiza pares A/B como cand_alpha y cand_beta para evaluación AB/BA sin sesgo posicional."""
     if cand_a_imgs is None or cand_b_imgs is None:
         raise ValueError("Candidate image lists cannot be None")
     out_abs = os.path.abspath(str(out_dir))
     os.makedirs(out_abs, exist_ok=True)
-    swap = secrets.randbelow(2) == 1
-    alpha_src, beta_src = (cand_b_imgs, cand_a_imgs) if swap else (cand_a_imgs, cand_b_imgs)
-    def _cp(srcs: List[str], prefix: str) -> List[str]:
-        copied_list: List[str] = []
-        for idx, s in enumerate(srcs, 1):
-            if os.path.isfile(str(s)):
-                dst = os.path.join(out_abs, f"{prefix}_{idx:02d}{os.path.splitext(str(s))[1] or '.png'}")
-                shutil.copy2(str(s), dst)
-                copied_list.append(dst)
-        return copied_list
-    return {"out_dir": out_abs, "alpha_origin": "B" if swap else "A", "beta_origin": "A" if swap else "B", "alpha_files": _cp(alpha_src, "cand_alpha"), "beta_files": _cp(beta_src, "cand_beta")}
 
-def distill_visual_artifact(niche: str, artifact_id: str, source_files: List[str], elo_rating: float, w3c_tokens: Optional[Dict[str, Any]] = None, arsenal_root: Optional[str] = None) -> Dict[str, Any]:
+    swapped = secrets.randbelow(2) == 1
+    alpha_src, beta_src = (cand_b_imgs, cand_a_imgs) if swapped else (cand_a_imgs, cand_b_imgs)
+    return {
+        "out_dir": out_abs,
+        "alpha_origin": "B" if swapped else "A",
+        "beta_origin": "A" if swapped else "B",
+        "alpha_files": _copy_blind_candidates(alpha_src, out_abs, "cand_alpha"),
+        "beta_files": _copy_blind_candidates(beta_src, out_abs, "cand_beta"),
+    }
+
+
+def distill_visual_artifact(
+    niche: str,
+    artifact_id: str,
+    source_files: List[str],
+    elo_rating: float,
+    w3c_tokens: Optional[Dict[str, Any]] = None,
+    arsenal_root: Optional[str] = None,
+) -> Dict[str, Any]:
     """Destila módulos campeones parametrizables al Arsenal Visual Soberano (~/.aleph/visual_arsenal)."""
     if source_files is None:
         raise ValueError("source_files cannot be None")
@@ -342,7 +454,8 @@ def distill_visual_artifact(niche: str, artifact_id: str, source_files: List[str
     safe_art = "".join(c if c.isalnum() or c in ("_", "-") else "_" for c in str(artifact_id or "artifact"))
     dest_dir = os.path.join(root, safe_niche, safe_art)
     os.makedirs(dest_dir, exist_ok=True)
-    copied: List[Dict[str, Any]] = []
+
+    copied_entries: List[Dict[str, Any]] = []
     for src in source_files:
         src_abs = os.path.abspath(str(src))
         if not os.path.isfile(src_abs):
@@ -350,28 +463,52 @@ def distill_visual_artifact(niche: str, artifact_id: str, source_files: List[str
         dst = os.path.join(dest_dir, os.path.basename(src_abs))
         shutil.copy2(src_abs, dst)
         raw = Path(dst).read_bytes()
-        copied.append({"filename": os.path.basename(dst), "path": dst, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
-    manifest = {"niche": str(niche), "artifact_id": safe_art, "elo_rating": float(elo_rating), "w3c_tokens": w3c_tokens or {}, "files": copied, "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat()}
-    m_path = os.path.join(dest_dir, "manifest.json")
-    Path(m_path).write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
-    return {**manifest, "manifest_path": m_path}
+        copied_entries.append({
+            "filename": os.path.basename(dst),
+            "path": dst,
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+        })
 
-def recall_arsenal_modules(design_mode: str, limit: int = 3, arsenal_root: Optional[str] = None) -> List[Dict[str, Any]]:
+    manifest = {
+        "niche": str(niche),
+        "artifact_id": safe_art,
+        "elo_rating": float(elo_rating),
+        "w3c_tokens": w3c_tokens or {},
+        "files": copied_entries,
+        "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+    }
+    manifest_path = os.path.join(dest_dir, "manifest.json")
+    Path(manifest_path).write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {**manifest, "manifest_path": manifest_path}
+
+
+def recall_arsenal_modules(
+    design_mode: str,
+    limit: int = 3,
+    arsenal_root: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """Recupera los módulos destilados de mayor Elo filtrados por modo/nicho visual."""
     root = os.path.abspath(arsenal_root or os.path.join(os.path.expanduser("~"), ".aleph", "visual_arsenal"))
     if not os.path.isdir(root):
         return []
-    key, items = str(design_mode or "").strip().lower(), []
-    for root_dir, _dirs, files in os.walk(root):
-        if "manifest.json" in files:
-            try:
-                m = json.loads(Path(os.path.join(root_dir, "manifest.json")).read_text(encoding="utf-8"))
-                niche_val = str(m.get("niche") or "").lower()
-                if not key or key in niche_val or niche_val in key:
-                    items.append(m)
-            except Exception as exc:
-                _ = exc
-    items.sort(key=lambda x: -float(x.get("elo_rating", 0.0)))
+
+    mode_key = str(design_mode or "").strip().lower()
+    items: List[Dict[str, Any]] = []
+    for current_dir, _subdirs, files in os.walk(root):
+        if "manifest.json" not in files:
+            continue
+        manifest_file = Path(current_dir) / "manifest.json"
+        try:
+            manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            _LOG.debug("Skipping unreadable arsenal manifest %s: %s", manifest_file, exc)
+            continue
+        niche_val = str(manifest.get("niche") or "").lower()
+        if not mode_key or mode_key in niche_val or niche_val in mode_key:
+            items.append(manifest)
+
+    items.sort(key=lambda entry: -float(entry.get("elo_rating", 0.0)))
     return items[: max(1, int(limit))]
 
 def cli_visual_evolve(argv: List[str]) -> int:

@@ -468,14 +468,6 @@ class AlephEngine:
         return self.cegis_engine.verify_and_autorepair(source_code=source_code, use_bitvectors=use_bitvectors)
 
 
-    def __getattr__(self, name: str):
-        if name.startswith("prove_"):
-            from aleph_core.research_archive.engine_provers_archive import ArchivedEngineProvers
-            fn = getattr(ArchivedEngineProvers, name, None)
-            if fn is not None:
-                return fn.__get__(self, type(self))
-        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
-
     def prove_omega_continual_self_improvement_and_bitacora_vault(
         self,
         query_context: str = "PostgreSQL 18 zero-downtime DDL, CSS subgrid WCAG 2.2, PageRank KV-Cache y consenso BFT",
@@ -744,7 +736,6 @@ class AlephUniversalMCPServer:
     PROTOCOL_VERSION = "2025-06-18"
     _MANIFEST_CACHE_LOCK = threading.RLock()
     _TOOLS_MANIFEST_CACHE: Optional[Tuple[Dict[str, Any], ...]] = None
-    _DOT_ALEPH_TOOL_NAMES_CACHE: Optional[frozenset] = None
     _TOOL_SCHEMA_CACHE: Optional[Dict[str, Dict[str, Any]]] = None
     _SEARCH_INDEX_CACHE: Optional[Dict[str, Any]] = None
     _SEARCH_CHUNK_RE = re.compile(r"[A-Za-z0-9]+")
@@ -900,6 +891,102 @@ class AlephUniversalMCPServer:
         for _t in _SOVEREIGN_FAST_TOOLS
     }
     _SOVEREIGN_TOOL_NAMES = frozenset(_SOVEREIGN_FAST_SCHEMA_MAP.keys())
+    _EXTRA_LIVE_TOOLS: Tuple[Dict[str, Any], ...] = (
+        {
+            "name": "aleph_ide_lifecycle_hook_and_hygiene_gate",
+            "description": "Ejecuta los 4 hooks nativos (.aleph/hooks/*) y el escáner determinista de higiene y anti-placeholders.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "command": {"type": "string"},
+                    "source_code": {"type": "string"},
+                    "stdout": {"type": "string"},
+                    "scan_repo": {"type": "boolean", "default": False},
+                },
+            },
+        },
+        {
+            "name": "aleph_visual_browser_audit",
+            "description": "Audita interfaz HTML o URL en Chromium headless canónico (overflow-x, contraste WCAG, fuentes, CLS/FPS y filmstrip).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path_or_url": {"type": "string"},
+                    "html_content": {"type": "string"},
+                    "capture_scroll_storyboard": {"type": "boolean", "default": True},
+                },
+            },
+        },
+        {
+            "name": "aleph_studio_media_backends",
+            "description": "Reporta estado de backends multimedia locales de El Aleph Foundry (Blender, FFmpeg, Node v22, shadcn MCP).",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "aleph_git_sovereign_gate_audit",
+            "description": "Audita un diccionario de archivos Python/TS/Rust/VBA con Z3/AST/Polyglot via GitSovereignGate.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"files_map": {"type": "object"}},
+                "required": ["files_map"],
+            },
+        },
+        {
+            "name": "aleph_verify_double_entry_ledger",
+            "description": "Verifica invariantes de conservación de partida doble en transacciones contables (sum(debits) == sum(credits)).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"transactions": {"type": "array", "items": {"type": "object"}}},
+                "required": ["transactions"],
+            },
+        },
+        {
+            "name": "aleph_verify_state_machine_invariants",
+            "description": "Verifica alcance temporal e invariantes de transiciones FSM en máquinas de estados finitos.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "initial_state": {"type": "string"},
+                    "transitions": {"type": "array", "items": {"type": "object"}},
+                    "forbidden_states": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["transitions"],
+            },
+        },
+        {
+            "name": "aleph_prove_relational_equivalence",
+            "description": "Demuestra equivalencia relacional (o testigo divergente) entre función original y candidata refactorizada.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "original_source": {"type": "string"},
+                    "candidate_source": {"type": "string"},
+                    "orig_func_name": {"type": "string"},
+                    "cand_func_name": {"type": "string"},
+                },
+                "required": ["original_source", "candidate_source"],
+            },
+        },
+        {
+            "name": "aleph_mine_symbolic_specifications",
+            "description": "Mina precondiciones y poscondiciones simbólicas desde el AST de código Python.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"source_code": {"type": "string"}},
+                "required": ["source_code"],
+            },
+        },
+        {
+            "name": "aleph_run_mutation_testing",
+            "description": "Evalúa calidad de especificación/aserciones ejecutando operadores de mutación sobre una función objetivo.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"source_code": {"type": "string"}, "target_function": {"type": "string"}},
+                "required": ["source_code"],
+            },
+        },
+    )
     _COMPACT_TOOL_ORDER = (
         "aleph_verify_and_repair",
         "aleph_apply_semantic_patch",
@@ -910,23 +997,14 @@ class AlephUniversalMCPServer:
         "aleph_omega_dgm_alphaevolve_self_improve",
         "aleph_bitacora_vault_status_and_telemetry",
         "aleph_prove_omega_continual_self_improvement_hipporag2_titans_zero_forgetting_and_bitacora_vault",
-        "aleph_sovereign_execute",
-        "aleph_route_skills",
-        "aleph_audit_code",
-        "aleph_verify_z3",
-        "aleph_design_create",
-        "aleph_swarm_governor_50_orchestrate",
+        "aleph_analyze_interprocedural_taint",
+        "aleph_verify_deep_supabase_rls",
+        "aleph_discover_or_invoke",
     )
 
     def __init__(self, engine: Optional[AlephEngine] = None):
         self.engine = engine or AlephEngine(engine_id="aleph_mcp_server_v3")
-        self._dot_aleph_srv: Optional[Any] = None
         cls = type(self)
-        self._dot_aleph_tool_names: Optional[set] = (
-            set(cls._DOT_ALEPH_TOOL_NAMES_CACHE)
-            if cls._DOT_ALEPH_TOOL_NAMES_CACHE is not None
-            else None
-        )
         if cls._TOOL_SCHEMA_CACHE is not None:
             self._tool_schema_cache = cls._TOOL_SCHEMA_CACHE
 
@@ -952,7 +1030,6 @@ class AlephUniversalMCPServer:
             str(repo_root),
             str(dot_aleph),
             str(dot_aleph / "lib"),
-            str(dot_aleph / "v4_engine"),
             str(dot_aleph / "scripts"),
             str(dot_aleph / "hooks"),
         ]
@@ -972,7 +1049,7 @@ class AlephUniversalMCPServer:
 
         for mod_name in list(sys.modules):
             top = mod_name.split(".")[0]
-            if top not in {"lib", "scripts", "hooks", "v4_engine"}:
+            if top not in {"lib", "scripts", "hooks"}:
                 continue
             mod = sys.modules.get(mod_name)
             mod_file = getattr(mod, "__file__", None)
@@ -983,46 +1060,27 @@ class AlephUniversalMCPServer:
             if mod_paths and any(not _under(str(p), dot_aleph) for p in mod_paths):
                 del sys.modules[mod_name]
 
-    def _get_dot_aleph_mcp_server(self) -> Any:
-        if self._dot_aleph_srv is None:
-            self._ensure_dot_aleph_paths()
-            import lib.aleph_mcp_server as _dot_srv_mod
-            self._dot_aleph_srv = _dot_srv_mod.AlephMCPServer()
-            self._dot_aleph_tool_names = {t["name"] for t in _dot_srv_mod.MCP_TOOLS_SCHEMA}
-        return self._dot_aleph_srv
-
     def get_tools_manifest(self) -> List[Dict[str, Any]]:
         cls = type(self)
         cached = cls._TOOLS_MANIFEST_CACHE
         if cached is not None:
-            if self._dot_aleph_tool_names is None and cls._DOT_ALEPH_TOOL_NAMES_CACHE is not None:
-                self._dot_aleph_tool_names = set(cls._DOT_ALEPH_TOOL_NAMES_CACHE)
             return list(cached)
 
-        cls = type(self)
         with cls._MANIFEST_CACHE_LOCK:
             cached = cls._TOOLS_MANIFEST_CACHE
             if cached is not None:
-                if self._dot_aleph_tool_names is None and cls._DOT_ALEPH_TOOL_NAMES_CACHE is not None:
-                    self._dot_aleph_tool_names = set(cls._DOT_ALEPH_TOOL_NAMES_CACHE)
                 return list(cached)
-            from aleph_core.research_archive.mcp_manifest_archive import build_raw_tools_manifest
-            tools = build_raw_tools_manifest()
-            self._ensure_dot_aleph_paths()
-            import lib.aleph_mcp_server as _dot_srv_mod
-            existing_names = {t['name'] for t in tools}
-            for _t in _dot_srv_mod.MCP_TOOLS_SCHEMA:
-                if _t['name'] not in existing_names:
-                    tools.append(_t)
-                    existing_names.add(_t['name'])
-            dot_names = frozenset(t['name'] for t in _dot_srv_mod.MCP_TOOLS_SCHEMA)
-            cls._DOT_ALEPH_TOOL_NAMES_CACHE = dot_names
+            tools = [dict(t) for t in cls._SOVEREIGN_FAST_TOOLS]
+            seen = {t["name"] for t in tools}
+            for extra in cls._EXTRA_LIVE_TOOLS:
+                if extra["name"] not in seen:
+                    tools.append(dict(extra))
+                    seen.add(extra["name"])
             cls._TOOL_SCHEMA_CACHE = {
-                t['name']: t.get('inputSchema', {}).get('properties', {})
+                t["name"]: t.get("inputSchema", {}).get("properties", {})
                 for t in tools
             }
             cls._TOOLS_MANIFEST_CACHE = tuple(tools)
-            self._dot_aleph_tool_names = set(dot_names)
             self._tool_schema_cache = cls._TOOL_SCHEMA_CACHE
             return list(cls._TOOLS_MANIFEST_CACHE)
 
@@ -1491,44 +1549,6 @@ class AlephUniversalMCPServer:
                 "shard_breakdown": {sh: shard_counts[sh] for sh in sorted(shard_counts)},
             }
 
-        elif tool_name == "aleph_v4_verify_aep_scm_hcm_pqc_and_bft":
-            self._ensure_dot_aleph_paths()
-            from v4_engine.aep_protocol import AEPMessageType, AEPProtocolEngine
-            from v4_engine.causal_world_model import UnifiedProgramGraph
-            from v4_engine.holographic_causal_memory import HolographicCausalMemoryEngine
-            from v4_engine.pqc_crypto_sealing import PQCSovereignShield
-            from v4_engine.super_swarm_bft import SuperSwarmOrchestrator
-
-            payload_dict = {"ping": 1, "state_hash": str(args.get("state_hash", "tree_v33"))}
-            frame = AEPProtocolEngine.unpack_frame(
-                AEPProtocolEngine.pack_frame(AEPMessageType.HEARTBEAT, payload_dict)
-            )
-            scm = UnifiedProgramGraph("v4_runtime_gate")
-            scm.add_causal_edge("X", "Y")
-            hcm = HolographicCausalMemoryEngine()
-            digest = hcm.store_causal_episode(
-                "ep_runtime",
-                str(args.get("cause", "overflow")),
-                str(args.get("effect", "crash")),
-                str(args.get("remediation", "clamp")),
-            )
-            shield = PQCSovereignShield()
-            state_hash = str(args.get("state_hash", "merkle_root_v33"))
-            seal = shield.seal_codebase_state(state_hash)
-            pqc_ok = shield.verify_sealed_state(state_hash, seal)
-            agents_n = max(4, int(args.get("total_agents", 10)))
-            swarm = SuperSwarmOrchestrator(total_agents=agents_n, initial_stake_per_agent=1000)
-            dag_res = swarm.execute_dag_round(round_num=1, honest_count=swarm.dag_engine.quorum_threshold)
-            return {
-                "status": "PASS",
-                "aep_verified": frame.decode_json() == payload_dict,
-                "scm_downstream_y": "Y" in scm.downstream_cone("X"),
-                "hcm_digest_hex": digest,
-                "pqc_seal_verified": pqc_ok,
-                "bft_quorum_threshold": swarm.dag_engine.quorum_threshold,
-                "bft_certificates_count": dag_res["certificates_count"],
-            }
-
         elif tool_name == "aleph_ide_lifecycle_hook_and_hygiene_gate":
             self._ensure_dot_aleph_paths()
             import os as _os
@@ -1562,17 +1582,6 @@ class AlephUniversalMCPServer:
                 "source_cleanliness": src_clean,
                 "repository_hygiene": repo_clean,
             }
-
-        elif tool_name == "aleph_swarm_governor_50_orchestrate":
-            self._ensure_dot_aleph_paths()
-            import tempfile
-            from scripts.swarm_governor_50 import SwarmGovernor50
-
-            n_agents = max(1, int(args.get("num_agents", 50)))
-            dur_s = min(1.0, max(0.01, float(args.get("duration_seconds", 0.05))))
-            with tempfile.TemporaryDirectory(prefix="aleph_swarm50_") as tmp_wt:
-                gov = SwarmGovernor50(num_agents=n_agents, worktree_dir=tmp_wt)
-                return gov.simulate_concurrent_swarm(duration_seconds=dur_s)
 
         elif tool_name == "aleph_discover_or_invoke":
             action = str(args.get("action", "discover")).strip().lower()
@@ -1636,9 +1645,139 @@ class AlephUniversalMCPServer:
                 return {"status": "INVOKED", "action": "invoke", "target_tool": target, "result": result_payload}
             return {"status": "ERROR", "action": action, "error": f"Unsupported action '{action}'."}
 
+        elif tool_name == "aleph_visual_browser_audit":
+            from aleph_core.visual.browser_auditor import audit_visual_target
+            return audit_visual_target(
+                path_or_url=str(args.get("path_or_url") or ""),
+                html_content=args.get("html_content"),
+                capture_scroll_storyboard=bool(args.get("capture_scroll_storyboard", True)),
+            )
+
+        elif tool_name == "aleph_studio_media_backends":
+            from aleph_core.visual.studio_foundry import detect_media_backends
+            return detect_media_backends()
+
+        elif tool_name == "aleph_git_sovereign_gate_audit":
+            from aleph_core.verification import GitSovereignGate
+            fmap = args.get("files_map") or {}
+            rep = GitSovereignGate.audit_files_dict({str(k): str(v) for k, v in fmap.items()})
+            return {
+                "safe_to_commit": rep.safe_to_commit,
+                "inspected_files_count": rep.inspected_files_count,
+                "inspected_functions_count": rep.inspected_functions_count,
+                "blocking_defects": rep.blocking_defects,
+                "polyglot_violations": rep.polyglot_violations,
+                "formal_proofs_passed": rep.formal_proofs_passed,
+            }
+
+        elif tool_name == "aleph_verify_double_entry_ledger":
+            from dataclasses import asdict
+            import json as _json
+            from aleph_core.verification.z3_prover import DoubleEntryLedgerVerifier, LedgerPosting, LedgerTransaction
+            raw_posts = args.get("postings")
+            if isinstance(raw_posts, str) and raw_posts.strip():
+                try:
+                    raw_posts = _json.loads(raw_posts)
+                except Exception:
+                    raw_posts = None
+            if not isinstance(raw_posts, list) or not raw_posts:
+                raw_posts = [
+                    {"account_id": "acct_source", "amount_cents": -1000},
+                    {"account_id": "acct_dest", "amount_cents": 1000},
+                ]
+            postings = [
+                LedgerPosting(account_id=str(p.get("account_id", "")), amount_cents=int(p.get("amount_cents", 0)))
+                for p in raw_posts if isinstance(p, dict)
+            ]
+            tx = LedgerTransaction(
+                tx_id=str(args.get("tx_id") or "tx_default_01"),
+                idempotency_key=str(args.get("idempotency_key") or "idem_default_key_0001"),
+                postings=postings,
+            )
+            raw_bal = args.get("current_balances")
+            if isinstance(raw_bal, str) and raw_bal.strip():
+                try:
+                    raw_bal = _json.loads(raw_bal)
+                except Exception:
+                    raw_bal = None
+            if not isinstance(raw_bal, dict) or not raw_bal:
+                raw_bal = {"acct_source": 5000, "acct_dest": 0}
+            balances = {str(k): int(v) for k, v in raw_bal.items()}
+            return asdict(DoubleEntryLedgerVerifier.verify_transaction(tx, balances))
+
+        elif tool_name == "aleph_verify_state_machine_invariants":
+            from dataclasses import asdict
+            import json as _json
+            from aleph_core.verification.z3_prover import StateMachineTransition, TemporalStateMachineVerifier
+            raw_trs = args.get("transitions")
+            if isinstance(raw_trs, str) and raw_trs.strip():
+                try:
+                    raw_trs = _json.loads(raw_trs)
+                except Exception:
+                    raw_trs = None
+            if not isinstance(raw_trs, list) or not raw_trs:
+                raw_trs = [{"source": "INIT", "target": "DONE", "action": "complete"}]
+            trs = [
+                StateMachineTransition(
+                    source=str(t.get("source", "")),
+                    target=str(t.get("target", "")),
+                    action=str(t.get("action", "")),
+                    guard=t.get("guard"),
+                )
+                for t in raw_trs if isinstance(t, dict)
+            ]
+            init_state = str(args.get("initial_state") or "INIT")
+            raw_terms = args.get("terminal_states")
+            term_states = [str(s) for s in raw_terms] if isinstance(raw_terms, list) and raw_terms else ["DONE"]
+            raw_states = args.get("states")
+            states = [str(s) for s in raw_states] if isinstance(raw_states, list) and raw_states else list({init_state, *term_states})
+            raw_forb = args.get("forbidden_transitions")
+            forb = raw_forb if isinstance(raw_forb, list) else None
+            rep = TemporalStateMachineVerifier.verify_state_machine(
+                machine_name=str(args.get("machine_name") or "fsm_audit"),
+                states=states,
+                initial_state=init_state,
+                terminal_states=term_states,
+                transitions=trs,
+                forbidden_transitions=forb,
+            )
+            return asdict(rep)
+
+        elif tool_name == "aleph_prove_relational_equivalence":
+            from aleph_core.verification.z3_prover import RelationalEquivalenceProver
+            eq = RelationalEquivalenceProver.prove_equivalence(
+                original_source=str(args.get("original_source", "")),
+                candidate_source=str(args.get("candidate_source", "")),
+                orig_func_name=args.get("orig_func_name"),
+                cand_func_name=args.get("cand_func_name"),
+            )
+            return {
+                "equivalent": eq.equivalent,
+                "status": eq.status,
+                "original_function": eq.original_function,
+                "candidate_function": eq.candidate_function,
+                "divergence_witness": eq.divergence_witness,
+                "candidate_safety_passed": eq.candidate_safety_passed,
+            }
+
+        elif tool_name == "aleph_mine_symbolic_specifications":
+            from dataclasses import asdict
+            from aleph_core.verification.z3_prover import SymbolicSpecificationMiner
+            src = str(args.get("source_code") or "def id_safe(x: int) -> int:\n    return x\n")
+            return asdict(SymbolicSpecificationMiner.mine_and_verify(src, function_name=args.get("function_name")))
+
+        elif tool_name == "aleph_run_mutation_testing":
+            from dataclasses import asdict
+            from aleph_core.verification.z3_prover import MutationTestingEngine
+            src = str(args.get("source_code") or "def add_ints(a: int, b: int) -> int:\n    return a + b\n")
+            return asdict(MutationTestingEngine.analyze_and_mutate(
+                src,
+                target_function_name=args.get("target_function"),
+                test_inputs=args.get("test_inputs"),
+            ))
+
         else:
-            from aleph_core.research_archive.mcp_dispatch_archive import dispatch_archived_mcp_tool
-            return dispatch_archived_mcp_tool(self, tool_name, args)
+            raise ValueError(f"Unknown MCP tool: {tool_name}")
 
 
     def serve_stdio(self):
@@ -1663,7 +1802,7 @@ class AlephUniversalMCPServer:
 
     def get_gemini_function_declarations(self) -> List[Dict[str, Any]]:
         """
-        Exporta las 19 herramientas formales de El Aleph en el formato nativo FunctionDeclaration
+        Exporta las herramientas formales vivas de El Aleph en el formato nativo FunctionDeclaration
         del SDK oficial de Google Gemini API (google-genai / types.Tool).
         """
         declarations = []
@@ -1887,15 +2026,3 @@ class AlephUniversalMCPServer:
         if _return_server:
             return httpd
         httpd.serve_forever()
-
-
-def __getattr__(name: str):
-    if name.startswith("__") and name.endswith("__"):
-        raise AttributeError(name)
-    if name == "_LAZY_Z3_PROVER_SYMBOLS" or name == "_LazyZ3Symbol" or name.endswith("Prover") or name.endswith("Report") or name.endswith("Engine"):
-        from aleph_core.research_archive import engine_provers_archive as _ep
-        if hasattr(_ep, name):
-            val = getattr(_ep, name)
-            globals()[name] = val
-            return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

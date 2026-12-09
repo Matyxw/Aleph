@@ -310,9 +310,8 @@ def cli_extract_dna(argv: List[str]) -> int:
         raise SystemExit("Usage: aleph_cli.py extract-dna <url_or_html_path>")
     print(json.dumps(extract_live_design_dna(str(argv[0])), indent=2, ensure_ascii=False))
     return 0
-def cli_studio_status() -> int:
+def cli_studio_status(argv: Optional[List[str]] = None) -> int:
+    _ = argv
     data = detect_media_backends()
-    if data is None:
-        return 1
     print(json.dumps(data, indent=2, ensure_ascii=False))
     return 0

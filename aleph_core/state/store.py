@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any, List, Set, Tuple
 from dataclasses import dataclass, field
 from contextlib import contextmanager
-from aleph_core.config import DB_PATH, SQLITE_TIMEOUT_SEC, DEFAULT_LEASE_TIMEOUT_SEC
+from aleph_core.config import DB_PATH, SQLITE_TIMEOUT_SEC, DEFAULT_LEASE_TIMEOUT_SEC, get_runtime_dir
 from aleph_core.state.epistemic import EpistemicClaim, EpistemicStatus
 
 
@@ -68,8 +68,16 @@ class CachedTaskResult:
     created_at: float
 
 class StateStore:
-    def __init__(self, db_path: Path = DB_PATH, pool_connections: Optional[bool] = None):
-        self.db_path = Path(db_path)
+    def __init__(self, db_path: Optional[Path] = None, pool_connections: Optional[bool] = None):
+        if db_path is None:
+            if os.environ.get("ALEPH_DATA_DIR"):
+                self.db_path = Path(DB_PATH)
+            elif os.environ.get("ALEPH_RUNTIME_DIR"):
+                self.db_path = Path(get_runtime_dir()) / "aleph_state.db"
+            else:
+                self.db_path = Path(DB_PATH)
+        else:
+            self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._db_lock = threading.RLock()
         self._local = threading.local()

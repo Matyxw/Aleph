@@ -100,30 +100,60 @@ def _tokenize(text: str) -> set:
     return set(re.findall(r"[a-z0-9_]{3,}", text.lower()))
 
 
-def _load_candidate_rules(root_path: Path) -> List[Dict[str, str]]:
+def _load_candidate_rules(root_path: Path, prompt_lower: str = "", limit: int = 3) -> List[Dict[str, str]]:
+    from aleph_core.config import get_runtime_dir
+
     if root_path is None:
         return [dict(r) for r in _BASELINE_RULES]
     collected: Dict[str, Dict[str, str]] = {}
-    for base_r in _BASELINE_RULES:
-        bid = str(base_r.get("rule_id", ""))
-        collected[bid] = dict(base_r)
+    rt_dir = get_runtime_dir(str(root_path))
 
-    canon_file = Path(os.path.join(str(root_path), ".aleph", "rules", "CANONICAL_RULES.json"))
-    if canon_file.exists():
+    vault_file = Path(os.path.join(str(root_path), ".aleph", "BITACORA_MASTER_VAULT_V33.json"))
+    if vault_file.is_file():
         try:
-            raw = json.loads(canon_file.read_text(encoding="utf-8"))
-            for item in raw.get("rules", []):
-                if isinstance(item, dict) and item.get("id"):
-                    rid = str(item.get("id", ""))
-                    collected[rid] = {
-                        "rule_id": rid,
-                        "category": str(item.get("category", "governance")),
-                        "directive": str(item.get("directive", item.get("title", "")))[:180],
-                    }
-        except Exception as exc:
-            _LOG.debug("Skipping canonical rules load: %s", exc)
+            from aleph_core.memory.bitacora_fts import BitacoraFTSIndex
 
-    evo_db = Path(os.path.join(str(root_path), ".aleph", "runtime", "session_evolution.db"))
+            fts = BitacoraFTSIndex(db_path=os.path.join(rt_dir, "bitacora_fts.db"), repo_root=str(root_path))
+            fts.ensure_indexed(str(vault_file))
+            domain_hint = None
+            if any(k in prompt_lower for k in ("rls", "supabase", "postgres", "sql")):
+                domain_hint = "postgresql"
+            elif any(k in prompt_lower for k in ("z3", "smt", "ast")):
+                domain_hint = "verific"
+            elif any(k in prompt_lower for k in ("css", "html", "react", "ui")):
+                domain_hint = "ui"
+            hits = fts.search(prompt_lower or "verificacion formal z3 seguridad", limit=max(limit, 5), domain_hint=domain_hint)
+            for h in hits:
+                rid = str(h.get("rule_id", ""))
+                collected[rid] = {
+                    "rule_id": rid,
+                    "category": str(h.get("domain", "bitacora")),
+                    "directive": _clean_word_truncate(str(h.get("title") or h.get("rule_text") or ""), 180),
+                    "_bm25": str(h.get("bm25_score", 1.0)),
+                }
+        except Exception as exc:
+            _LOG.debug("BitacoraFTSIndex recall skipped: %s", exc)
+
+    if not collected:
+        for base_r in _BASELINE_RULES:
+            bid = str(base_r.get("rule_id", ""))
+            collected[bid] = dict(base_r)
+        canon_file = Path(os.path.join(str(root_path), ".aleph", "rules", "CANONICAL_RULES.json"))
+        if canon_file.exists():
+            try:
+                raw = json.loads(canon_file.read_text(encoding="utf-8"))
+                for item in raw.get("rules", []):
+                    if isinstance(item, dict) and item.get("id"):
+                        rid = str(item.get("id", ""))
+                        collected[rid] = {
+                            "rule_id": rid,
+                            "category": str(item.get("category", "governance")),
+                            "directive": str(item.get("directive", item.get("title", "")))[:180],
+                        }
+            except Exception as exc:
+                _LOG.debug("Skipping canonical rules load: %s", exc)
+
+    evo_db = Path(os.path.join(rt_dir, "session_evolution.db"))
     if evo_db.exists():
         conn = None
         try:
@@ -152,13 +182,17 @@ def _load_candidate_rules(root_path: Path) -> List[Dict[str, str]]:
 
 def _recall_top_rules(prompt_lower: str, root_path: Path, limit: int = 3) -> List[Dict[str, str]]:
     q_tokens = _tokenize(prompt_lower)
-    rules = _load_candidate_rules(root_path)
-    scored: List[Tuple[int, str, Dict[str, str]]] = []
+    rules = _load_candidate_rules(root_path, prompt_lower=prompt_lower, limit=limit)
+    scored: List[Tuple[float, str, Dict[str, str]]] = []
     for r in rules:
-        blob = f"{r.get('rule_id', '')} {r.get('category', '')} {r.get('directive', '')}".lower()
-        overlap = len(q_tokens & _tokenize(blob))
-        bonus = 1 if r.get("rule_id") in ("REG-001", "REG-006", "REG-007") else 0
-        scored.append((overlap * 10 + bonus, str(r.get("rule_id", "")), r))
+        if "_bm25" in r:
+            score = float(r["_bm25"]) * 10.0 + len(q_tokens & _tokenize(r.get("directive", "").lower()))
+        else:
+            blob = f"{r.get('rule_id', '')} {r.get('category', '')} {r.get('directive', '')}".lower()
+            overlap = len(q_tokens & _tokenize(blob))
+            bonus = 1 if r.get("rule_id") in ("REG-001", "REG-006", "REG-007") else 0
+            score = float(overlap * 10 + bonus)
+        scored.append((score, str(r.get("rule_id", "")), r))
     scored.sort(key=lambda item: (-item[0], item[1]))
     top: List[Dict[str, str]] = []
     for _, _, r in scored[: max(1, limit)]:
@@ -324,8 +358,10 @@ class ExecutivePreflight:
                 skills_tag = "design-taste-frontend+impeccable+emil-design-eng+review-animations"
             else:
                 skills_tag = "design-taste-frontend+impeccable"
+            from aleph_core.config import get_runtime_dir
+
             gene_tag = ""
-            evo_db = os.path.join(str(root_path), ".aleph", "runtime", "visual_evolution.db")
+            evo_db = os.path.join(get_runtime_dir(str(root_path)), "visual_evolution.db")
             if os.path.isfile(evo_db):
                 from aleph_core.visual.visual_evolve import recall_elite_genes
                 genes = recall_elite_genes(design_mode, limit=1, db_path=evo_db)

@@ -23,9 +23,9 @@
         "aleph_verify_and_repair",
         "aleph_analyze_interprocedural_taint",
         "aleph_verify_deep_supabase_rls",
-        "aleph_verify_zero_downtime_ddl",
-        "aleph_build_pagerank_repomap",
-        "aleph_audit_and_repair_design_tokens_wcag"
+        "aleph_run_optimality_tournament",
+        "aleph_git_sovereign_gate_audit",
+        "aleph_visual_browser_audit"
       ],
       "timeout": 30000
     }

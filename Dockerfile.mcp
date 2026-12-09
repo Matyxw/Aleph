@@ -7,29 +7,23 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
+COPY requirements.txt /tmp/requirements.txt
 RUN pip install --upgrade pip \
-    && pip install \
-      "pydantic>=1.10.0" \
-      "numpy>=1.24.0" \
-      "PyYAML>=6.0" \
-      "z3-solver>=4.12.0" \
-      "starlette>=0.41.0" \
-      "uvicorn>=0.32.0" \
-      "PyJWT[crypto]>=2.9.0" \
-      "cryptography>=43.0.0" \
-      "httpx>=0.27.0"
+    && pip install -r /tmp/requirements.txt
 
 
 FROM python:3.12-slim AS runtime
 
 ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONPATH="/app" \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE="1" \
+    PYTHONUNBUFFERED="1" \
     HOME="/tmp" \
+    TMPDIR="/tmp" \
+    ALEPH_RUNTIME_DIR="/tmp/aleph_runtime" \
     ALEPH_MCP_AUTH_MODE="oauth2_jwt" \
     ALEPH_MCP_PROFILE="remote_sovereign" \
-    PORT=8080
+    PORT="8080"
 
 RUN groupadd --gid 10001 aleph \
     && useradd --uid 10001 --gid 10001 --home-dir /tmp --shell /sbin/nologin --no-create-home aleph
@@ -37,10 +31,14 @@ RUN groupadd --gid 10001 aleph \
 COPY --from=builder /opt/venv /opt/venv
 
 WORKDIR /app
+COPY --chown=root:root pyproject.toml /app/pyproject.toml
+COPY --chown=root:root requirements.txt /app/requirements.txt
 COPY --chown=root:root aleph_cli.py /app/aleph_cli.py
 COPY --chown=root:root aleph_core /app/aleph_core
-COPY --chown=root:root .aleph /app/.aleph
-RUN mkdir -p /app/.aleph/runtime && chown 10001:10001 /app/.aleph/runtime
+COPY --chown=root:root .aleph/BITACORA_MASTER_VAULT_V33.json /app/.aleph/BITACORA_MASTER_VAULT_V33.json
+COPY --chown=root:root .aleph/rules /app/.aleph/rules
+COPY --chown=root:root .aleph/gemini4_models.json /app/.aleph/gemini4_models.json
+COPY --chown=root:root .aleph/EXECUTIVE_KERNEL.md /app/.aleph/EXECUTIVE_KERNEL.md
 
 USER 10001:10001
 

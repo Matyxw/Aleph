@@ -30,6 +30,37 @@ _AI_SLOP_RE = re.compile(
 _FIXED_WIDE_RE = re.compile(r"(?:\bmin-width|\bwidth)\s*:\s*(?:[4-9]\d{2}|\d{4,})px\b", re.IGNORECASE)
 
 
+_HEX_COLOR_RE = re.compile(r"#[0-9a-fA-F]{3,8}\b")
+_LEGACY_COLOR_FN_RE = re.compile(r"\b(rgba?|hsla?)\s*\(")
+
+
+class ZeroLiteralCSSValidator:
+    """Linter CSS determinista: detecta colores literales hex o rgb()/hsl() fuera de tokens."""
+
+    @classmethod
+    def validate_css(cls, css_content: str) -> List[Dict[str, Any]]:
+        violations: List[Dict[str, Any]] = []
+        for idx, line in enumerate(css_content.splitlines(), start=1):
+            stripped = line.strip()
+            if stripped.startswith(("/*", "*", "//")):
+                continue
+            for hex_hit in _HEX_COLOR_RE.findall(line):
+                violations.append({
+                    "line": idx,
+                    "rule": "ZERO_LITERAL_HEX",
+                    "match": hex_hit,
+                    "message": f"Hex literal '{hex_hit}' fuera de tokens var(--*)/OKLCH.",
+                })
+            for fn_hit in _LEGACY_COLOR_FN_RE.findall(line):
+                violations.append({
+                    "line": idx,
+                    "rule": "ZERO_LITERAL_LEGACY_COLOR",
+                    "match": fn_hit,
+                    "message": f"Color legado '{fn_hit}' fuera de tokens OKLCH/var(--*).",
+                })
+        return violations
+
+
 def _run_incremental_ui_gate(payload: Dict[str, Any], repo_root: Path) -> Dict[str, Any]:
     """Auditoría determinista UI en cierre (solo se activa si changed_files incluye archivos UI)."""
     default_ui = {
@@ -66,17 +97,6 @@ def _run_incremental_ui_gate(payload: Dict[str, Any], repo_root: Path) -> Dict[s
     if not ui_files:
         return default_ui
 
-    aleph_lib = os.path.join(str(repo_root), ".aleph", "lib")
-    if aleph_lib not in sys.path:
-        sys.path.insert(0, aleph_lib)
-
-    zero_literal_cls = None
-    try:
-        from aleph_token_compiler import ZeroLiteralCSSValidator
-        zero_literal_cls = ZeroLiteralCSSValidator
-    except ImportError as exc:
-        _LOG.debug("ZeroLiteralCSSValidator lazy import skipped: %s", exc)
-
     blocking: List[str] = []
     advisories: List[str] = []
     for rel_name, src in ui_files.items():
@@ -88,8 +108,8 @@ def _run_incremental_ui_gate(payload: Dict[str, Any], repo_root: Path) -> Dict[s
             blocking.append(f"[{rel_name}] MISSING_REDUCED_MOTION: animación sin prefers-reduced-motion.")
         if _FIXED_WIDE_RE.search(src) and "max-width" not in src and "overflow-x" not in src:
             advisories.append(f"[{rel_name}] HORIZONTAL_OVERFLOW_RISK: ancho fijo >=400px sin max-width/overflow-x.")
-        if zero_literal_cls is not None and rel_name.lower().endswith((".css", ".scss")):
-            lit_issues = zero_literal_cls.validate_css(src)
+        if rel_name.lower().endswith((".css", ".scss")):
+            lit_issues = ZeroLiteralCSSValidator.validate_css(src)
             if lit_issues:
                 advisories.append(f"[{rel_name}] {len(lit_issues)} color(es) literal(es) fuera de tokens var(--*)/OKLCH.")
 
@@ -348,7 +368,8 @@ def evaluate_stop_gate(payload: Dict[str, Any]) -> Dict[str, Any]:
             if safe_payload.get("db_path"):
                 db_path = Path(str(safe_payload.get("db_path")))
             else:
-                db_path = Path(os.path.join(str(repo_root), ".aleph", "runtime", "session_evolution.db"))
+                from aleph_core.config import get_runtime_dir
+                db_path = Path(os.path.join(get_runtime_dir(str(repo_root)), "session_evolution.db"))
             db_path.parent.mkdir(parents=True, exist_ok=True)
             store = StateStore(db_path=db_path)
 

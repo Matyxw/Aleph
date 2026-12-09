@@ -13,3 +13,6 @@ __pycache__/
 .aleph/runtime/
 .bitacora_vault.lock
 node_modules/
+*.egg-info/
+dist/
+build/

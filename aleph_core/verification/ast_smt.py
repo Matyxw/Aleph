@@ -6,6 +6,7 @@ Soporta intrínsecos matemáticos (len, abs, min, max, int, bool), expresiones t
 """
 import ast
 import threading
+import zlib
 from typing import Dict, List, Tuple, Any, Optional, Callable
 
 try:
@@ -15,35 +16,36 @@ except ImportError:
     z3 = None
     HAS_Z3 = False
 
-_THREAD_LOCAL_SOLVER = threading.local()
+Z3_THREAD_LOCK = threading.RLock()
+_SHARED_Z3_SOLVER: Any = None
 
 
 def prove_formula_unsat(formula: Any, timeout_ms: int = 200) -> Optional[bool]:
     """
     Verifica si una fórmula Z3 es insatisfactible (UNSAT) usando un z3.Solver()
-    thread-local con push()/pop() y timeout acotado.
+    protegido por Z3_THREAD_LOCK (Z3 C++ main_ctx no es thread-safe entre hilos).
     Retorna True si UNSAT, False si SAT, o None si UNKNOWN o z3-solver no está disponible.
     """
+    global _SHARED_Z3_SOLVER
     if not HAS_Z3 or z3 is None:
         return None
-    if isinstance(formula, bool):
-        formula = z3.BoolVal(formula)
-    solver = getattr(_THREAD_LOCAL_SOLVER, "solver", None)
-    if solver is None:
-        solver = z3.Solver()
-        _THREAD_LOCAL_SOLVER.solver = solver
-    solver.set("timeout", max(1, int(timeout_ms)))
-    solver.push()
-    try:
-        solver.add(formula)
-        res = solver.check()
-        if res == z3.unsat:
-            return True
-        if res == z3.sat:
-            return False
-        return None
-    finally:
-        solver.pop()
+    with Z3_THREAD_LOCK:
+        if isinstance(formula, bool):
+            formula = z3.BoolVal(formula)
+        if _SHARED_Z3_SOLVER is None:
+            _SHARED_Z3_SOLVER = z3.Solver()
+        _SHARED_Z3_SOLVER.set("timeout", max(1, int(timeout_ms)))
+        _SHARED_Z3_SOLVER.push()
+        try:
+            _SHARED_Z3_SOLVER.add(formula)
+            res = _SHARED_Z3_SOLVER.check()
+            if res == z3.unsat:
+                return True
+            if res == z3.sat:
+                return False
+            return None
+        finally:
+            _SHARED_Z3_SOLVER.pop()
 
 class ASTContractExtractor:
     """Extrae precondiciones, poscondiciones e invariantes desde AST (decoradores y docstrings)."""
@@ -128,6 +130,10 @@ class SMTExpressionBuilder:
 
     def _compile_symbolic(self, node: ast.AST) -> Any:
         if isinstance(node, ast.Constant):
+            if isinstance(node.value, str):
+                return ("CONST", (zlib.crc32(node.value.encode("utf-8")) & 0x7FFFFFFF) + 1)
+            if isinstance(node.value, float):
+                return ("CONST", int(node.value) if node.value == int(node.value) else (0 if node.value == 0.0 else 1))
             return ("CONST", node.value)
         elif isinstance(node, ast.Name):
             var_name = self.name_resolver(node.id) if self.name_resolver else node.id
@@ -229,10 +235,13 @@ class SMTExpressionBuilder:
             return ("SUBSCRIPT", arr_name, self._compile_symbolic(node.slice))
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fn_id = node.func.id
-            if fn_id == "len" and node.args:
+            if fn_id == "cast" and len(node.args) >= 2:
+                return self._compile_symbolic(node.args[1])
+            elif fn_id == "len" and node.args:
                 arg = node.args[0]
                 if isinstance(arg, ast.Name):
-                    return self.get_var(f"{arg.id}_len")
+                    len_key = self.name_resolver(f"{arg.id}_len") if self.name_resolver else f"{arg.id}_len"
+                    return self.get_var(len_key)
                 return ("CONST", 0)
             elif fn_id == "abs" and len(node.args) == 1:
                 x_expr = self._compile_symbolic(node.args[0])
@@ -273,12 +282,25 @@ class SMTExpressionBuilder:
             return z3.Int2BV(expr, self.bv_bits)
         return expr
 
+    def _coerce_z3_bool(self, expr: Any) -> Any:
+        if isinstance(expr, z3.BoolRef):
+            return expr
+        if isinstance(expr, z3.BitVecRef):
+            return expr != z3.BitVecVal(0, self.bv_bits)
+        return expr != z3.IntVal(0)
+
     def _compile_z3(self, node: ast.AST) -> Any:
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool):
                 return z3.BoolVal(node.value)
             elif isinstance(node.value, int):
                 return z3.BitVecVal(node.value, self.bv_bits) if self.use_bitvectors else z3.IntVal(node.value)
+            elif isinstance(node.value, float):
+                iv = int(node.value) if node.value == int(node.value) else (0 if node.value == 0.0 else 1)
+                return z3.BitVecVal(iv, self.bv_bits) if self.use_bitvectors else z3.IntVal(iv)
+            elif isinstance(node.value, str):
+                tag = (zlib.crc32(node.value.encode("utf-8")) & 0x7FFFFFFF) + 1
+                return z3.BitVecVal(tag, self.bv_bits) if self.use_bitvectors else z3.IntVal(tag)
             elif node.value is None:
                 return z3.IntVal(0)
         elif isinstance(node, ast.Name):
@@ -287,7 +309,7 @@ class SMTExpressionBuilder:
         elif isinstance(node, ast.UnaryOp):
             operand = self._compile_z3(node.operand)
             if isinstance(node.op, ast.Not):
-                return z3.Not(operand)
+                return z3.Not(self._coerce_z3_bool(operand))
             elif isinstance(node.op, ast.USub):
                 return -operand
             elif isinstance(node.op, ast.UAdd):
@@ -356,8 +378,12 @@ class SMTExpressionBuilder:
                         acc = acc * base_val
                     return acc
         elif isinstance(node, ast.BoolOp):
-            values = [self._compile_z3(v) for v in node.values]
-            return z3.And(*values) if isinstance(node.op, ast.And) else z3.Or(*values)
+            if isinstance(node.op, ast.And):
+                return z3.And(*[self._coerce_z3_bool(self._compile_z3(v)) for v in node.values])
+            vals = [self._compile_z3(v) for v in node.values]
+            if len(vals) == 2 and not all(isinstance(v, z3.BoolRef) for v in vals):
+                return z3.If(self._coerce_z3_bool(vals[0]), self._coerce_z3_int(vals[0]), self._coerce_z3_int(vals[1]))
+            return z3.Or(*[self._coerce_z3_bool(v) for v in vals])
         elif isinstance(node, ast.Compare):
             # `'clave' in dict` / `'clave' not in dict`: el string constante de la izquierda
             # no es una expresión SMT; se modela vía la variable booleana `<dict>_has_<clave>`.
@@ -404,7 +430,7 @@ class SMTExpressionBuilder:
                 curr_left = curr_right
             return z3.And(*conditions) if len(conditions) > 1 else conditions[0]
         elif isinstance(node, ast.IfExp):
-            return z3.If(self._compile_z3(node.test), self._compile_z3(node.body), self._compile_z3(node.orelse))
+            return z3.If(self._coerce_z3_bool(self._compile_z3(node.test)), self._coerce_z3_int(self._compile_z3(node.body)), self._coerce_z3_int(self._compile_z3(node.orelse)))
         elif isinstance(node, ast.Subscript):
             if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
                 d_name = node.value.id if isinstance(node.value, ast.Name) else "d"
@@ -417,10 +443,13 @@ class SMTExpressionBuilder:
             return z3.Select(arr_var, self._compile_z3(node.slice))
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             fn_id = node.func.id
-            if fn_id == "len" and node.args:
+            if fn_id == "cast" and len(node.args) >= 2:
+                return self._compile_z3(node.args[1])
+            elif fn_id == "len" and node.args:
                 arg = node.args[0]
                 if isinstance(arg, ast.Name):
-                    return self.get_var(f"{arg.id}_len")
+                    len_key = self.name_resolver(f"{arg.id}_len") if self.name_resolver else f"{arg.id}_len"
+                    return self.get_var(len_key)
                 return z3.Int("len_expr")
             elif fn_id == "abs" and len(node.args) == 1:
                 x = self._compile_z3(node.args[0])

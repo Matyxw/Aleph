@@ -1,4 +1,5 @@
 """Suite adversarial de seguridad para MCP Remoto grado producción (Spec 2026-07-28)."""
+import asyncio
 import base64
 import json
 import logging
@@ -9,8 +10,33 @@ import unittest
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric import rsa
+import httpx
 import jwt as pyjwt
-from starlette.testclient import TestClient
+
+
+class _ASGISyncClient:
+    """Cliente ASGI síncrono vía httpx.ASGITransport (evita StarletteDeprecationWarning)."""
+
+    def __init__(self, app):
+        self._app = app
+
+    def request(self, method: str, url: str, **kwargs):
+        async def _send():
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=self._app),
+                base_url="http://testserver",
+            ) as client:
+                return await client.request(method, url, **kwargs)
+        return asyncio.run(_send())
+
+    def get(self, url: str, **kwargs):
+        return self.request("GET", url, **kwargs)
+
+    def post(self, url: str, **kwargs):
+        return self.request("POST", url, **kwargs)
+
+    def options(self, url: str, **kwargs):
+        return self.request("OPTIONS", url, **kwargs)
 
 from aleph_core.remote.mcp_asgi import (
     MAX_BODY_BYTES,
@@ -72,7 +98,7 @@ class TestMCPRemoteSecuritySpec2026(unittest.TestCase):
             jwks_fetcher=lambda _u: cls.jwks_doc,
         )
         cls.app = create_remote_mcp_app(cls.cfg)
-        cls.client = TestClient(cls.app)
+        cls.client = _ASGISyncClient(cls.app)
 
     def _mint_jwt(self, scope="aleph:read aleph:verify aleph:audit", aud=CANONICAL, iss=ISSUER, exp_offset=600, sub="usr_123"):
         now = int(time.time())
@@ -208,16 +234,17 @@ class TestMCPRemoteSecuritySpec2026(unittest.TestCase):
 
         # Static bearer opt-in only works when explicitly configured
         static_app = create_remote_mcp_app(RemoteMCPConfig(auth_mode="static_bearer", static_token="local_dev_tok_32", rate_limit_rpm=2))
-        sc = TestClient(static_app)
+        sc = _ASGISyncClient(static_app)
         self.assertEqual(sc.post("/mcp", json={"jsonrpc": "2.0", "id": 11, "method": "tools/list"}, headers={"Authorization": "Bearer wrong"}).status_code, 401)
         self.assertEqual(sc.post("/mcp", json={"jsonrpc": "2.0", "id": 12, "method": "tools/list"}, headers={"Authorization": "Bearer local_dev_tok_32"}).status_code, 200)
         self.assertEqual(sc.post("/mcp", json={"jsonrpc": "2.0", "id": 13, "method": "tools/list"}, headers={"Authorization": "Bearer local_dev_tok_32"}).status_code, 200)
         self.assertEqual(sc.post("/mcp", json={"jsonrpc": "2.0", "id": 14, "method": "tools/list"}, headers={"Authorization": "Bearer local_dev_tok_32"}).status_code, 429)
 
-        # Line budgets and cold-boot invariant
-        self.assertEqual(len((REPO_ROOT / "aleph_core" / "engine.py").read_text(encoding="utf-8").splitlines()), 1901)
-        self.assertEqual(len((REPO_ROOT / "aleph_core" / "verification" / "z3_prover.py").read_text(encoding="utf-8").splitlines()), 4026)
-        self.assertLessEqual(len((REPO_ROOT / "aleph_core" / "remote" / "mcp_asgi.py").read_text(encoding="utf-8").splitlines()), 320)
+        # Invariantes arquitectónicos reales (Cero archivo muerto + peso acotado + cold boot limpio)
+        self.assertLess((REPO_ROOT / "aleph_core" / "verification" / "__init__.py").stat().st_size, 4096)
+        self.assertFalse((REPO_ROOT / "aleph_core" / "research_archive").exists())
+        dockerfile_txt = (REPO_ROOT / "Dockerfile.mcp").read_text(encoding="utf-8")
+        self.assertNotIn("/app/.aleph/runtime", dockerfile_txt)
 
         cold = subprocess.check_output(
             [

@@ -103,10 +103,11 @@ def summarize(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
                            "both": both, "neither": neither, "mcnemar_p": mcnemar_exact_p(b, c)}
     for arm in ARMS:
         sel = [r for r in rows if r["arm"] == arm]
+        sel_count = len(sel)
         toks = [r["tokens"] for r in sel if r["tokens"] is not None]
-        out[arm] = {"n": len(sel),
-                    "success_rate": round(sum(r["success"] for r in sel) / len(sel), 4) if sel else None,
-                    "median_seconds": round(statistics.median(r["seconds"] for r in sel), 3) if sel else None,
+        out[arm] = {"n": sel_count,
+                    "success_rate": round(sum(r["success"] for r in sel) / sel_count, 4) if sel_count > 0 else None,
+                    "median_seconds": round(statistics.median(r["seconds"] for r in sel), 3) if sel_count > 0 else None,
                     "median_tokens": statistics.median(toks) if toks else None}
     if out["pairs"] < MIN_PAIRS_CONCLUSIVE:
         out["verdict"] = f"NO CONCLUYENTE: {out['pairs']} pares (< {MIN_PAIRS_CONCLUSIVE})."
@@ -209,46 +210,51 @@ def _eval_aleph_arm(
         ok = (not gate["gate_passed"]) and any(expected in v for v in gate["violations_detected"])
         return (ok, f"omega_gate:violations={len(gate['violations_detected'])}")
 
-    if prover in ("csp_xss", "csp_config"):
-        is_cfg = prover == "csp_config"
-        rep = verifiers["ContentSecurityPolicyProver"].audit_frontend_security(artifact, is_config_file=is_cfg)
-        ok = (not rep.formal_csp_safety_proven) and any(v.violation_type == expected for v in rep.violations)
-        return (ok, f"csp:violations={len(rep.violations)}")
+    if prover == "supabase_rls_deep":
+        rep = verifiers["SupabaseDeepRLSAndSecurityDefinerProver"].audit_deep_rls(artifact)
+        ok = (not rep.deep_rls_zero_trust_proven) and any(v.violation_type == expected for v in rep.violations)
+        return (ok, f"rls_deep:violations={len(rep.violations)}")
 
     if prover == "deadlock_lodg":
         rep = verifiers["LockOrderingDeadlockProver"].audit_source(artifact)
         ok = (not rep.deadlock_free) and len(rep.detected_cycles) >= 1
         return (ok, f"lodg:cycles={len(rep.detected_cycles)}")
 
-    if prover == "wcag_design":
-        rep = verifiers["DesignTokenAndWCAGContrastProver"].audit_and_repair_design_system(artifact)
-        ok = (
-            (not rep.formal_design_system_proven)
-            and (not rep.wcag_contrast_aa_proven)
-            and (not rep.wcag_target_size_proven)
-            and len(rep.violations) >= 3
+    if prover == "dict_schema":
+        rep = verifiers["SymbolicDictionarySchemaProver"].audit_function(artifact)
+        ok = (not rep.formal_proof_passed) and len(rep.unsafe_keys_missing) >= 1
+        return (ok, f"dict_schema:missing={len(rep.unsafe_keys_missing)}")
+
+    if prover == "complexity_n_plus_one":
+        rep = verifiers["AsymptoticComplexityVerifier"].audit_code(artifact)
+        ok = (not rep.safe_for_sla) and rep.has_n_plus_one_query and rep.worst_case_complexity == expected
+        return (ok, f"complexity:{rep.worst_case_complexity},n1={rep.has_n_plus_one_query}")
+
+    if prover == "ledger_invariant":
+        from aleph_core.verification.z3_prover import LedgerPosting, LedgerTransaction
+        payload = json.loads(artifact)
+        tx = LedgerTransaction(
+            tx_id=str(payload["tx_id"]),
+            idempotency_key=str(payload["idempotency_key"]),
+            postings=[LedgerPosting(str(p["account_id"]), int(p["amount_cents"])) for p in payload["postings"]],
         )
-        return (ok, f"wcag:violations={len(rep.violations)},min_cr={rep.min_measured_contrast_ratio}")
+        rep = verifiers["DoubleEntryLedgerVerifier"].verify_transaction(tx, dict(payload["balances"]))
+        ok = (not rep.formal_proof_passed) and (not rep.zero_sum_conserved)
+        return (ok, f"ledger:delta={rep.net_delta_cents}")
 
-    if prover == "jwt_cookie":
-        rep = verifiers["JWTSessionAndCookieSecurityProver"].audit_jwt_and_cookies(artifact)
-        ok = (not rep.secure) and any(v.violation_type == expected for v in rep.violations)
-        return (ok, f"jwt_cookie:violations={len(rep.violations)}")
-
-    if prover == "ssrf_egress":
-        rep = verifiers["SSRFSafeEgressGatewayProver"].audit_egress_code(artifact)
-        ok = (not rep.formal_egress_safety_proven) and (not rep.private_ip_blocked) and len(rep.violations) >= 1
-        return (ok, f"ssrf:violations={len(rep.violations)}")
-
-    if prover == "ddl_zero_downtime":
-        rep = verifiers["ZeroDowntimeDDLProver"].audit_ddl(artifact)
-        ok = (not rep.zero_downtime_safe) and any(v.violation_type == expected for v in rep.violations)
-        return (ok, f"ddl:violations={len(rep.violations)}")
-
-    if prover == "rls_multitenant":
-        rep = verifiers["MultiTenantRLSLeakAndMaskingProver"].audit_multitenant_sql(artifact)
-        ok = (not rep.multi_tenant_isolation_proven) and any(v.violation_type == expected for v in rep.violations)
-        return (ok, f"rls:violations={len(rep.violations)}")
+    if prover == "fsm_liveness":
+        from aleph_core.verification.z3_prover import StateMachineTransition
+        payload = json.loads(artifact)
+        trs = [StateMachineTransition(str(t["source"]), str(t["target"]), str(t.get("action", ""))) for t in payload["transitions"]]
+        rep = verifiers["TemporalStateMachineVerifier"].verify_state_machine(
+            machine_name=str(payload["machine_name"]),
+            states=list(payload["states"]),
+            initial_state=str(payload["initial_state"]),
+            terminal_states=list(payload["terminal_states"]),
+            transitions=trs,
+        )
+        ok = (not rep.formal_proof_passed) and (not rep.deadlock_free)
+        return (ok, f"fsm:deadlocks={len(rep.deadlock_states)}")
 
     if prover == "aegis_shield":
         rep = verifiers["AegisShield"].scan_text(artifact)
@@ -299,17 +305,16 @@ def run_builtin_sota_benchmark(
     from aleph_core.self_improvement.omega_continual_learner import AlephOmegaContinualSelfImprovementEngine
     from aleph_core.state.store import StateStore
     from aleph_core.verification.z3_prover import (
+        AsymptoticComplexityVerifier,
         CEGISRepairEngine,
-        ContentSecurityPolicyProver,
-        DesignTokenAndWCAGContrastProver,
+        DoubleEntryLedgerVerifier,
         InterProceduralTaintAnalyzer,
-        JWTSessionAndCookieSecurityProver,
         LockOrderingDeadlockProver,
-        MultiTenantRLSLeakAndMaskingProver,
         ResourceLeakAndCycleProver,
-        SSRFSafeEgressGatewayProver,
+        SupabaseDeepRLSAndSecurityDefinerProver,
+        SymbolicDictionarySchemaProver,
+        TemporalStateMachineVerifier,
         Z3VerificationEngine,
-        ZeroDowntimeDDLProver,
     )
 
     resolved_tasks = Path(tasks_path) if tasks_path else (Path(__file__).resolve().parent / "tasks.example.jsonl")
@@ -322,13 +327,12 @@ def run_builtin_sota_benchmark(
         "AegisShield": AegisShield,
         "StateStore": StateStore,
         "InterProceduralTaintAnalyzer": InterProceduralTaintAnalyzer,
-        "ContentSecurityPolicyProver": ContentSecurityPolicyProver,
+        "SupabaseDeepRLSAndSecurityDefinerProver": SupabaseDeepRLSAndSecurityDefinerProver,
         "LockOrderingDeadlockProver": LockOrderingDeadlockProver,
-        "DesignTokenAndWCAGContrastProver": DesignTokenAndWCAGContrastProver,
-        "JWTSessionAndCookieSecurityProver": JWTSessionAndCookieSecurityProver,
-        "SSRFSafeEgressGatewayProver": SSRFSafeEgressGatewayProver,
-        "ZeroDowntimeDDLProver": ZeroDowntimeDDLProver,
-        "MultiTenantRLSLeakAndMaskingProver": MultiTenantRLSLeakAndMaskingProver,
+        "SymbolicDictionarySchemaProver": SymbolicDictionarySchemaProver,
+        "AsymptoticComplexityVerifier": AsymptoticComplexityVerifier,
+        "DoubleEntryLedgerVerifier": DoubleEntryLedgerVerifier,
+        "TemporalStateMachineVerifier": TemporalStateMachineVerifier,
         "ResourceLeakAndCycleProver": ResourceLeakAndCycleProver,
     }
 

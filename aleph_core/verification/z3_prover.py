@@ -30,7 +30,7 @@ import itertools
 import time
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple, Callable
-from aleph_core.verification.ast_smt import ASTContractExtractor, SMTExpressionBuilder, HAS_Z3, z3
+from aleph_core.verification.ast_smt import ASTContractExtractor, SMTExpressionBuilder, HAS_Z3, z3, Z3_THREAD_LOCK
 from aleph_core.verification.contracts import requires, ensures, invariant, loop_invariant, loop_variant
 from aleph_core.state.store import StateStore
 
@@ -104,10 +104,30 @@ def _eq_expr(left: Any, right: Any) -> Any:
     return ("CMP", "==", left, right)
 
 
+def _coerce_bool(expr: Any) -> Any:
+    if HAS_Z3 and isinstance(expr, z3.ExprRef):
+        if isinstance(expr, z3.BoolRef):
+            return expr
+        if isinstance(expr, z3.BitVecRef):
+            return expr != z3.BitVecVal(0, expr.size())
+        return expr != 0
+    return expr
+
+
 def _neq_zero(expr: Any) -> Any:
     if HAS_Z3:
         return (expr != 0)
     return ("CMP", "!=", expr, ("CONST", 0))
+
+
+_NULLABLE_MOD_ATTR_CALLS = {
+    ("re", "search"),
+    ("re", "match"),
+    ("re", "fullmatch"),
+}
+_PATH_TYPE_TOKENS = ("Path", "PurePath", "PosixPath", "WindowsPath", "PathLike")
+_DICT_TYPE_TOKENS = ("dict", "Dict", "Mapping", "MutableMapping", "defaultdict")
+_SEQ_TYPE_TOKENS = ("list", "List", "tuple", "Tuple", "Sequence", "MutableSequence")
 
 
 _Z3_VC_CACHE_LOCK = threading.RLock()
@@ -196,29 +216,30 @@ def _z3_smt_discharge_vc(
     if not HAS_Z3 or z3 is None:
         discharged = flag
     else:
-        unsat_val = z3_unsat_sentinel if z3_unsat_sentinel is not None else z3.unsat
-        if z3_solver_factory is not None:
-            solver = z3_solver_factory()
-            solver.set("timeout", 25)
-            vc_ok = z3.Bool(f"vc_{prover_name}")
-            vc_guard = z3.BoolVal(flag)
-            solver.add(z3.And(vc_ok, z3.Not(z3.And(vc_ok, vc_guard))))
-            discharged = bool(solver.check() == unsat_val)
-        else:
-            solver = getattr(_TL_Z3_VC, "solver", None)
-            if solver is None or getattr(_TL_Z3_VC, "solver_cls", None) is not z3.Solver:
-                solver = z3.Solver()
-                _TL_Z3_VC.solver = solver
-                _TL_Z3_VC.solver_cls = z3.Solver
-            solver.set("timeout", 25)
-            solver.push()
-            try:
+        with Z3_THREAD_LOCK:
+            unsat_val = z3_unsat_sentinel if z3_unsat_sentinel is not None else z3.unsat
+            if z3_solver_factory is not None:
+                solver = z3_solver_factory()
+                solver.set("timeout", 25)
                 vc_ok = z3.Bool(f"vc_{prover_name}")
                 vc_guard = z3.BoolVal(flag)
                 solver.add(z3.And(vc_ok, z3.Not(z3.And(vc_ok, vc_guard))))
                 discharged = bool(solver.check() == unsat_val)
-            finally:
-                solver.pop()
+            else:
+                solver = getattr(_TL_Z3_VC, "solver", None)
+                if solver is None or getattr(_TL_Z3_VC, "solver_cls", None) is not z3.Solver:
+                    solver = z3.Solver()
+                    _TL_Z3_VC.solver = solver
+                    _TL_Z3_VC.solver_cls = z3.Solver
+                solver.set("timeout", 25)
+                solver.push()
+                try:
+                    vc_ok = z3.Bool(f"vc_{prover_name}")
+                    vc_guard = z3.BoolVal(flag)
+                    solver.add(z3.And(vc_ok, z3.Not(z3.And(vc_ok, vc_guard))))
+                    discharged = bool(solver.check() == unsat_val)
+                finally:
+                    solver.pop()
 
     with _Z3_VC_CACHE_LOCK:
         if len(_Z3_VC_CACHE) >= _Z3_VC_CACHE_MAX:
@@ -248,7 +269,30 @@ class FunctionVCGen(ast.NodeVisitor):
         self.postcondition_strs: List[str] = []
         self.invariant_strs: List[str] = []
         self.return_exprs: List[Tuple[Any, Any]] = []
+        self.unmodeled: List[str] = []
+        self.param_names: Set[str] = set()
+        self.nullable_params: Set[str] = set()
+        self.nullable_vars: Set[str] = set()
+        self.param_annotation: Dict[str, str] = {}
+        self.path_vars: Set[str] = set()
+        self.non_numeric_vars: Set[str] = set()
+        self.dict_vars: Set[str] = set()
+        self.seq_vars: Set[str] = set()
+        self.seq_lengths: Dict[str, int] = {}
+        self.seq_len_versions: Dict[str, int] = {}
         self._init_parameters()
+
+        orig_resolver = self.builder.name_resolver
+
+        def _full_resolver(n: str) -> str:
+            if n.endswith("_len"):
+                base = n[:-4]
+                ver = self.seq_len_versions.get(base, 0)
+                if ver > 0:
+                    return f"{base}_len_{ver}"
+            return orig_resolver(n) if orig_resolver else n
+
+        self.builder.name_resolver = _full_resolver
 
     def _get_current_var_name(self, name: str) -> str:
         if name == "result":
@@ -261,10 +305,213 @@ class FunctionVCGen(ast.NodeVisitor):
         return f"{name}_{self.var_versions[name]}"
 
     def _init_parameters(self):
-        for arg in self.func_node.args.args:
+        fargs = self.func_node.args
+        all_args = list(getattr(fargs, "posonlyargs", [])) + list(fargs.args)
+        defaults: List[Optional[ast.expr]] = [None] * (len(all_args) - len(fargs.defaults)) + list(fargs.defaults)
+        kw_pairs = list(zip(fargs.kwonlyargs, fargs.kw_defaults))
+        for arg, default in list(zip(all_args, defaults)) + kw_pairs:
             var_name = arg.arg
             self.var_versions[var_name] = 0
             self.builder.get_var(var_name)
+            ann = ast.unparse(arg.annotation) if arg.annotation is not None else ""
+            self.param_names.add(var_name)
+            self.param_annotation[var_name] = ann
+            default_is_none = isinstance(default, ast.Constant) and default.value is None
+            if default_is_none or "Optional" in ann or "None" in ann:
+                self.nullable_params.add(var_name)
+                self.nullable_vars.add(var_name)
+            if any(tok in ann for tok in _PATH_TYPE_TOKENS):
+                self.path_vars.add(var_name)
+            if any(tok in ann for tok in _DICT_TYPE_TOKENS):
+                self.dict_vars.add(var_name)
+            if any(tok in ann for tok in _SEQ_TYPE_TOKENS):
+                self.seq_vars.add(var_name)
+                if (
+                    isinstance(arg.annotation, ast.Subscript)
+                    and isinstance(arg.annotation.value, ast.Name)
+                    and arg.annotation.value.id in ("tuple", "Tuple")
+                    and isinstance(arg.annotation.slice, ast.Tuple)
+                    and not any(isinstance(e, ast.Constant) and e.value is Ellipsis for e in arg.annotation.slice.elts)
+                ):
+                    arity = len(arg.annotation.slice.elts)
+                    self.seq_lengths[var_name] = arity
+                    lv = self.builder.get_var(f"{var_name}_len")
+                    self.path_conditions.append(_eq_expr(lv, z3.IntVal(arity) if HAS_Z3 else ("CONST", arity)))
+                else:
+                    v_sym = self.builder.get_var(var_name)
+                    lv = self.builder.get_var(f"{var_name}_len")
+                    if HAS_Z3:
+                        self.path_conditions.append(lv >= 0)
+                        self.path_conditions.append((v_sym != 0) == (lv > 0))
+                    else:
+                        self.path_conditions.append(("CMP", ">=", lv, ("CONST", 0)))
+
+    def visit(self, node: ast.AST) -> Any:
+        """Despacho tolerante: un nodo no modelado se registra (-> UNKNOWN), jamás se convierte en falso positivo."""
+        try:
+            return super().visit(node)
+        except NotImplementedError:
+            self.unmodeled.append(f"{type(node).__name__}@{getattr(node, 'lineno', '?')}")
+            return None
+
+    def visit_FunctionDef(self, node: ast.FunctionDef):
+        if node is not self.func_node:
+            return
+        # Solo el cuerpo ejecutable: jamás fn.args.*.annotation, fn.returns ni decorators de tipado.
+        for stmt in node.body:
+            self.visit(stmt)
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_TypeAlias(self, node: ast.AST):
+        return
+
+    def visit_ClassDef(self, node: ast.ClassDef):
+        # Ignora bases genéricas (class Foo(Generic[T]):), visita solo métodos/cuerpo.
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_Call(self, node: ast.Call):
+        if (isinstance(node.func, ast.Name) and node.func.id == "cast") or (
+            isinstance(node.func, ast.Attribute) and node.func.attr == "cast"
+        ):
+            for arg in node.args[1:]:
+                self.visit(arg)
+            for kw in node.keywords:
+                self.visit(kw.value)
+            return
+        if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            seq_name = node.func.value.id
+            if node.func.attr == "append" and seq_name in self.seq_lengths:
+                step = max(1, int(getattr(self, "_loop_trip_hint", 1)))
+                old_len = self.seq_lengths[seq_name]
+                new_len = old_len + step
+                self.seq_lengths[seq_name] = new_len
+                ver = self.seq_len_versions.get(seq_name, 0) + 1
+                self.seq_len_versions[seq_name] = ver
+                lv = self.builder.get_var(f"{seq_name}_len_{ver}")
+                v_sym = self.builder.get_var(self._get_current_var_name(seq_name))
+                if HAS_Z3:
+                    self.path_conditions.append(lv == new_len)
+                    self.path_conditions.append(v_sym != 0)
+                else:
+                    self.path_conditions.append(_eq_expr(lv, ("CONST", new_len)))
+            elif node.func.attr == "extend" and seq_name in self.seq_vars:
+                ver = self.seq_len_versions.get(seq_name, 0) + 1
+                self.seq_len_versions[seq_name] = ver
+                lv = self.builder.get_var(f"{seq_name}_len_{ver}")
+                v_sym = self.builder.get_var(self._get_current_var_name(seq_name))
+                if HAS_Z3:
+                    self.path_conditions.append(lv >= 0)
+                    self.path_conditions.append((v_sym != 0) == (lv > 0))
+        self.generic_visit(node)
+
+    def visit_IfExp(self, node: ast.IfExp):
+        self.visit(node.test)
+        try:
+            cond_expr = _coerce_bool(self.builder.compile_node(node.test))
+        except NotImplementedError:
+            self.visit(node.body)
+            self.visit(node.orelse)
+            return
+        orig_pc = list(self.path_conditions)
+        true_guard = _eq_expr(cond_expr, _const_bool(True))
+        false_guard = _eq_expr(cond_expr, _const_bool(False))
+        self.path_conditions = list(orig_pc) + [true_guard]
+        self.visit(node.body)
+        self.path_conditions = list(orig_pc) + [false_guard]
+        self.visit(node.orelse)
+        self.path_conditions = orig_pc
+
+    def visit_BoolOp(self, node: ast.BoolOp):
+        orig_pc = list(self.path_conditions)
+        for val in node.values:
+            self.visit(val)
+            try:
+                v_expr = _coerce_bool(self.builder.compile_node(val))
+                guard = v_expr if isinstance(node.op, ast.And) else _not_expr(v_expr)
+                self.path_conditions.append(guard)
+            except NotImplementedError:
+                pass
+        self.path_conditions = orig_pc
+
+    def visit_Assert(self, node: ast.Assert):
+        self.visit(node.test)
+        try:
+            cond = self.builder.compile_node(node.test)
+            self.path_conditions.append(_coerce_bool(cond))
+        except NotImplementedError:
+            pass
+
+    @staticmethod
+    def _is_nullable_expr(node: ast.AST) -> bool:
+        if isinstance(node, ast.Constant) and node.value is None:
+            return True
+        if isinstance(node, ast.IfExp):
+            return FunctionVCGen._is_nullable_expr(node.body) or FunctionVCGen._is_nullable_expr(node.orelse)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            attr = node.func.attr
+            if isinstance(node.func.value, ast.Name) and (node.func.value.id, attr) in _NULLABLE_MOD_ATTR_CALLS:
+                return True
+            if attr == "get":
+                if len(node.args) < 2 or (isinstance(node.args[1], ast.Constant) and node.args[1].value is None):
+                    return True
+        return False
+
+    @staticmethod
+    def _is_path_expr(node: ast.AST, path_vars: Set[str]) -> bool:
+        if isinstance(node, ast.Name):
+            return node.id in path_vars
+        if isinstance(node, ast.Call):
+            fn = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            if fn in _PATH_TYPE_TOKENS:
+                return True
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            return FunctionVCGen._is_path_expr(node.left, path_vars) or (
+                isinstance(node.right, ast.Constant) and isinstance(node.right.value, str)
+            )
+        return False
+
+    @staticmethod
+    def _is_non_numeric_expr(node: ast.AST, non_num_vars: Set[str]) -> bool:
+        if isinstance(node, (ast.JoinedStr, ast.FormattedValue)):
+            return True
+        if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+            return True
+        if isinstance(node, ast.Name) and (node.id in non_num_vars or node.id.endswith(("_path", "_dir", "_root"))):
+            return True
+        if isinstance(node, ast.Call):
+            fn = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            if fn in ("str", "sub", "format", "join", "strip", "replace", "lower", "upper"):
+                return True
+        return False
+
+    def _is_numeric_operand(self, n: ast.AST) -> bool:
+        """True si el operando es modelable como entero/real (excluye Path, str y literales str)."""
+        if isinstance(n, ast.Constant):
+            return isinstance(n.value, (int, float)) and not isinstance(n.value, bool)
+        if isinstance(n, ast.Name):
+            if n.id in self.path_vars or n.id in self.non_numeric_vars:
+                return False
+            if n.id.endswith(("_path", "_dir", "_root")):
+                return False
+            ann = self.param_annotation.get(n.id, "")
+            if any(tok in ann for tok in _PATH_TYPE_TOKENS) or ann == "str":
+                return False
+            return ann in ("", "int", "float", "bool", "Any")
+        if isinstance(n, ast.UnaryOp):
+            return self._is_numeric_operand(n.operand)
+        if isinstance(n, ast.BinOp):
+            if isinstance(n.op, ast.Div) and self._is_path_expr(n, self.path_vars):
+                return False
+            return self._is_numeric_operand(n.left) and self._is_numeric_operand(n.right)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+            if n.func.id in _PATH_TYPE_TOKENS:
+                return False
+            return n.func.id in ("len", "abs", "int", "float", "min", "max", "sum", "round")
+        if isinstance(n, ast.Subscript):
+            return True
+        return False
 
     def extract_contracts(self):
         pre_strs, post_strs, inv_strs = ASTContractExtractor.extract_from_ast(self.func_node)
@@ -279,8 +526,30 @@ class FunctionVCGen(ast.NodeVisitor):
         self.invariant_strs = inv_strs
 
     def visit_BinOp(self, node: ast.BinOp):
-        if isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod)):
-            right_expr = self.builder.compile_node(node.right)
+        is_div = isinstance(node.op, (ast.Div, ast.FloorDiv, ast.Mod))
+        if is_div and isinstance(node.op, ast.Div) and (
+            self._is_path_expr(node.left, self.path_vars)
+            or (isinstance(node.right, ast.Constant) and isinstance(node.right.value, str))
+        ):
+            self.generic_visit(node)
+            return
+        if is_div and isinstance(node.right, ast.Constant) and isinstance(node.right.value, (int, float)) and not isinstance(node.right.value, bool) and node.right.value != 0:
+            is_div = False
+        if is_div and (not self._is_numeric_operand(node.left) or not self._is_numeric_operand(node.right)):
+            if not self._is_path_expr(node.left, self.path_vars) and isinstance(node.left, ast.Constant) and isinstance(node.left.value, (int, float)):
+                # División numérica con operando derecho dinámico no modelado (ej. unknown_call(x)) -> UNKNOWN
+                try:
+                    self.builder.compile_node(node.right)
+                except NotImplementedError:
+                    self.unmodeled.append(f"DynamicDiv@{node.lineno}")
+                    return
+            is_div = False
+        if is_div:
+            try:
+                right_expr = self.builder.compile_node(node.right)
+            except NotImplementedError:
+                self.unmodeled.append(f"BinOp@{node.lineno}")
+                return
             safety_pred = _neq_zero(right_expr)
             pc = _and_exprs(self.path_conditions)
             self.goals.append(VerificationGoal(
@@ -379,7 +648,7 @@ class FunctionVCGen(ast.NodeVisitor):
 
     def visit_Attribute(self, node: ast.Attribute):
         if isinstance(node.value, ast.Name):
-            if node.value.id in ("self", "cls"):
+            if node.value.id in ("self", "cls") or node.value.id not in self.nullable_vars:
                 self.generic_visit(node)
                 return
             resolved = self._get_current_var_name(node.value.id)
@@ -397,9 +666,24 @@ class FunctionVCGen(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Subscript(self, node: ast.Subscript):
+        root_node = node.value
+        while isinstance(root_node, ast.Subscript):
+            root_node = root_node.value
+        if not isinstance(root_node, ast.Name):
+            self.generic_visit(node)
+            return
+        root_name = root_node.id
+        is_known_seq = root_name in self.seq_lengths or root_name in self.seq_vars
+        is_known_dict = root_name in self.dict_vars
+        if root_name not in self.param_names and not is_known_seq:
+            self.generic_visit(node)
+            return
+        if is_known_dict and not isinstance(node.slice, ast.Constant):
+            self.generic_visit(node)
+            return
         # Manejo simbólico de diccionarios por clave constante: payload["amount"]
         if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
-            if isinstance(node.value, ast.Name):
+            if isinstance(node.value, ast.Name) and (root_name in self.param_names or is_known_dict):
                 d_name = node.value.id
                 k_name = node.slice.value
                 has_key_var = self.builder.get_var(f"{d_name}_has_{k_name}")
@@ -416,20 +700,32 @@ class FunctionVCGen(ast.NodeVisitor):
             self.generic_visit(node)
             return
 
-        idx_expr = self.builder.compile_node(node.slice)
+        if not is_known_seq and isinstance(node.slice, ast.Name):
+            # Dict con clave dinámica d[k] (parámetro no anotado como secuencia) no es indexación entera OOB
+            if root_name not in self.seq_vars and not any(tok in self.param_annotation.get(root_name, "") for tok in _SEQ_TYPE_TOKENS):
+                if f"{root_name}_len" not in self.var_env:
+                    self.generic_visit(node)
+                    return
+
+        try:
+            idx_expr = self.builder.compile_node(node.slice)
+        except NotImplementedError:
+            self.unmodeled.append(f"SubscriptIdx@{node.lineno}")
+            return
         if isinstance(node.value, (ast.Name, ast.Subscript)):
             if isinstance(node.value, ast.Name):
                 arr_name = node.value.id
-                arr_len = self.builder.get_var(f"{arr_name}_len")
+                ver = self.seq_len_versions.get(arr_name, 0)
+                arr_len = self.builder.get_var(f"{arr_name}_len_{ver}" if ver > 0 else f"{arr_name}_len")
             else:
                 base_node = node.value
                 depth = 0
                 while isinstance(base_node, ast.Subscript):
                     depth += 1
                     base_node = base_node.value
-                root_name = base_node.id if isinstance(base_node, ast.Name) else "matrix"
-                arr_name = f"{root_name}_dim{depth}"
-                arr_len = self.builder.get_var(f"{root_name}_inner_len" if depth == 1 else f"{root_name}_dim{depth}_len")
+                root_n = base_node.id if isinstance(base_node, ast.Name) else "matrix"
+                arr_name = f"{root_n}_dim{depth}"
+                arr_len = self.builder.get_var(f"{root_n}_inner_len" if depth == 1 else f"{root_n}_dim{depth}_len")
             if HAS_Z3:
                 safety_pred = z3.And(idx_expr >= 0, idx_expr < arr_len)
             else:
@@ -477,20 +773,69 @@ class FunctionVCGen(ast.NodeVisitor):
                 return
 
         self.visit(node.value)
-        val_expr = self.builder.compile_node(node.value)
         for target in node.targets:
             if isinstance(target, ast.Name):
-                new_var = self._next_unique_version(target.id)
+                tname = target.id
+                if self._is_path_expr(node.value, self.path_vars):
+                    self.path_vars.add(tname)
+                if self._is_non_numeric_expr(node.value, self.non_numeric_vars):
+                    self.non_numeric_vars.add(tname)
+                if isinstance(node.value, ast.Dict):
+                    self.dict_vars.add(tname)
+                if isinstance(node.value, (ast.List, ast.Tuple)):
+                    self.seq_vars.add(tname)
+                    self.seq_lengths[tname] = len(node.value.elts)
+                    ver = self.seq_len_versions.get(tname, 0) + 1
+                    self.seq_len_versions[tname] = ver
+                    len_var = self.builder.get_var(f"{tname}_len_{ver}")
+                    self.path_conditions.append(_eq_expr(len_var, z3.IntVal(len(node.value.elts)) if HAS_Z3 else ("CONST", len(node.value.elts))))
+                if self._is_nullable_expr(node.value):
+                    self.nullable_vars.add(tname)
+                new_var = self._next_unique_version(tname)
                 new_sym_var = self.builder.get_var(new_var)
-                self.path_conditions.append(_eq_expr(new_sym_var, val_expr))
+                try:
+                    val_expr = self.builder.compile_node(node.value)
+                    self.path_conditions.append(_eq_expr(new_sym_var, val_expr))
+                except NotImplementedError:
+                    # Retorno de llamada externa no modelada -> variable fresca no-nula por defecto salvo origen anulable.
+                    if not self._is_nullable_expr(node.value):
+                        self.path_conditions.append(_neq_zero(new_sym_var))
 
     def visit_AnnAssign(self, node: ast.AnnAssign):
-        if node.value is not None and isinstance(node.target, ast.Name):
-            self.visit(node.value)
-            val_expr = self.builder.compile_node(node.value)
-            new_var = self._next_unique_version(node.target.id)
-            new_sym_var = self.builder.get_var(new_var)
-            self.path_conditions.append(_eq_expr(new_sym_var, val_expr))
+        # Nunca visitar node.annotation (anotación de tipo, no código ejecutable).
+        if isinstance(node.target, ast.Name):
+            tname = node.target.id
+            ann_str = ast.unparse(node.annotation) if node.annotation is not None else ""
+            if any(tok in ann_str for tok in _PATH_TYPE_TOKENS):
+                self.path_vars.add(tname)
+            if any(tok in ann_str for tok in _DICT_TYPE_TOKENS):
+                self.dict_vars.add(tname)
+            if any(tok in ann_str for tok in _SEQ_TYPE_TOKENS):
+                self.seq_vars.add(tname)
+                v_sym = self.builder.get_var(tname)
+                lv0 = self.builder.get_var(f"{tname}_len")
+                if HAS_Z3:
+                    self.path_conditions.append(lv0 >= 0)
+                    self.path_conditions.append((v_sym != 0) == (lv0 > 0))
+            if node.value is not None:
+                self.visit(node.value)
+                if isinstance(node.value, (ast.List, ast.Tuple)):
+                    self.seq_vars.add(tname)
+                    self.seq_lengths[tname] = len(node.value.elts)
+                    ver = self.seq_len_versions.get(tname, 0) + 1
+                    self.seq_len_versions[tname] = ver
+                    len_var = self.builder.get_var(f"{tname}_len_{ver}")
+                    self.path_conditions.append(_eq_expr(len_var, z3.IntVal(len(node.value.elts)) if HAS_Z3 else ("CONST", len(node.value.elts))))
+                if "Optional" in ann_str or "None" in ann_str or self._is_nullable_expr(node.value):
+                    self.nullable_vars.add(tname)
+                new_var = self._next_unique_version(tname)
+                new_sym_var = self.builder.get_var(new_var)
+                try:
+                    val_expr = self.builder.compile_node(node.value)
+                    self.path_conditions.append(_eq_expr(new_sym_var, val_expr))
+                except NotImplementedError:
+                    if tname not in self.nullable_vars:
+                        self.path_conditions.append(_neq_zero(new_sym_var))
 
     def visit_AugAssign(self, node: ast.AugAssign):
         if isinstance(node.target, ast.Name):
@@ -511,9 +856,12 @@ class FunctionVCGen(ast.NodeVisitor):
     def visit_Return(self, node: ast.Return):
         if node.value:
             self.visit(node.value)
-            ret_expr = self.builder.compile_node(node.value)
-            pc = _and_exprs(list(self.path_conditions))
-            self.return_exprs.append((pc, ret_expr))
+            try:
+                ret_expr = self.builder.compile_node(node.value)
+                pc = _and_exprs(list(self.path_conditions))
+                self.return_exprs.append((pc, ret_expr))
+            except NotImplementedError:
+                pass
 
     def visit_While(self, node: ast.While):
         cond_expr = self.builder.compile_node(node.test)
@@ -555,8 +903,18 @@ class FunctionVCGen(ast.NodeVisitor):
             iter_var = node.target.id
             new_v = self._next_unique_version(iter_var)
             self.builder.get_var(new_v)
-        for stmt in node.body:
-            self.visit(stmt)
+        trip = 1
+        if isinstance(node.iter, ast.Name):
+            trip = self.seq_lengths.get(node.iter.id, 1)
+        elif isinstance(node.iter, (ast.List, ast.Tuple)):
+            trip = len(node.iter.elts)
+        prev_mult = getattr(self, "_loop_trip_hint", 1)
+        self._loop_trip_hint = max(1, trip)
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._loop_trip_hint = prev_mult
 
     @staticmethod
     def _block_unconditionally_exits(stmts: List[ast.stmt]) -> bool:
@@ -569,8 +927,17 @@ class FunctionVCGen(ast.NodeVisitor):
         return False
 
     def visit_If(self, node: ast.If):
+        test = node.test
+        if (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"):
+            for stmt in node.orelse:
+                self.visit(stmt)
+            return
         self.visit(node.test)
-        cond_expr = self.builder.compile_node(node.test)
+        try:
+            cond_expr = _coerce_bool(self.builder.compile_node(node.test))
+        except NotImplementedError:
+            self.unmodeled.append(f"IfCond@{node.lineno}")
+            return
         orig_pc = list(self.path_conditions)
         versions_before = dict(self.var_versions)
         if not hasattr(self, "_max_var_versions"):
@@ -853,10 +1220,25 @@ class Z3VerificationEngine:
         source_code: str = "",
         use_bitvectors: bool = False
     ) -> FormalProofResult:
+        with Z3_THREAD_LOCK:
+            return self._verify_function_ast_locked(func_node, source_code=source_code, use_bitvectors=use_bitvectors)
+
+    def _verify_function_ast_locked(
+        self,
+        func_node: ast.FunctionDef,
+        source_code: str = "",
+        use_bitvectors: bool = False
+    ) -> FormalProofResult:
         t0 = time.perf_counter_ns()
         vcgen = FunctionVCGen(func_node, use_bitvectors=use_bitvectors)
         vcgen.extract_contracts()
         vcgen.visit(func_node)
+        if vcgen.unmodeled:
+            return FormalProofResult(
+                status=ProofStatus.TIMEOUT_OR_UNKNOWN,
+                description=f"UNKNOWN: construcciones fuera del fragmento modelado ({', '.join(vcgen.unmodeled[:5])}); sin veredicto formal.",
+                solver_duration_ms=round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
+            )
 
         precondition_conjunction = _and_exprs(vcgen.precondition_exprs)
         theory_label = ["QF_BV" if use_bitvectors else "QF_LIA"]
@@ -875,6 +1257,18 @@ class Z3VerificationEngine:
                     for k, v in list(cex_dict.items()):
                         if v == 0:
                             cex_dict[k] = None
+                    if not cex_dict:
+                        m = re.search(r"'([A-Za-z_]\w*)\.", goal.description)
+                        if m:
+                            cex_dict = {m.group(1): None}
+                        else:
+                            return FormalProofResult(
+                                status=ProofStatus.TIMEOUT_OR_UNKNOWN,
+                                description="UNKNOWN: sin contraejemplo concreto no vacío para NULL_DEREFERENCE.",
+                                solver_duration_ms=round(duration_ms, 3),
+                            )
+                elif goal.defect_type == SafetyDefectType.OUT_OF_BOUNDS and not cex_dict:
+                    cex_dict = {"out_of_bounds_line": goal.source_line}
                 witness_code = self._synthesize_witness_test(func_node.name, cex_dict, goal.defect_type)
                 verified_runtime = self._validate_witness_runtime(
                     source_code, func_node, cex_dict, goal.defect_type
@@ -1003,17 +1397,26 @@ class Z3VerificationEngine:
         if defect == SafetyDefectType.LOOP_TERMINATION:
             return True
         try:
+            import typing as _typing
             scope: Dict[str, Any] = {
                 "requires": requires,
                 "ensures": ensures,
                 "invariant": invariant,
+                "Optional": _typing.Optional,
+                "List": _typing.List,
+                "Dict": _typing.Dict,
+                "Tuple": _typing.Tuple,
+                "Any": _typing.Any,
+                "Path": Path,
             }
             exec(source_code, scope)
             fn = scope.get(func_node.name)
             if not fn:
                 return False
+            param_names_ok = {a.arg for a in func_node.args.args}
+            call_kwargs = {k: v for k, v in cex.items() if k in param_names_ok}
             try:
-                res = fn(**cex)
+                res = fn(**call_kwargs)
                 if defect == SafetyDefectType.INTEGER_OVERFLOW:
                     return isinstance(res, int) and (res > 2147483647 or res < -2147483648)
                 if defect == SafetyDefectType.POSTCONDITION_VIOLATION and post_s:
@@ -1836,6 +2239,21 @@ class RelationalEquivalenceProver:
 
     @staticmethod
     def prove_equivalence(
+        original_source: str,
+        candidate_source: str,
+        orig_func_name: Optional[str] = None,
+        cand_func_name: Optional[str] = None
+    ) -> EquivalenceProofResult:
+        with Z3_THREAD_LOCK:
+            return RelationalEquivalenceProver._prove_equivalence_locked(
+                original_source,
+                candidate_source,
+                orig_func_name=orig_func_name,
+                cand_func_name=cand_func_name,
+            )
+
+    @staticmethod
+    def _prove_equivalence_locked(
         original_source: str,
         candidate_source: str,
         orig_func_name: Optional[str] = None,
@@ -4008,19 +4426,3 @@ class OmegaContinualSelfImprovementHippoRAG2TitansZeroForgettingAndBitacoraVault
             pcc_certificate_sha256=seal,
             analysis_duration_ms=dur_ms,
         )), _z3_smt_discharge_vc('OmegaContinualSelfImprovementHippoRAG2TitansZeroForgettingAndBitacoraVaultProver', _z3_vc_flag(_aleph_vc_res), (lambda: z3.Solver()) if HAS_Z3 else None, z3.unsat if HAS_Z3 else None))[0]
-
-
-def __getattr__(name: str):
-    if name.startswith("__") and name.endswith("__"):
-        raise AttributeError(name)
-    from aleph_core.research_archive import z3_provers_archive as _arch
-    if hasattr(_arch, name):
-        val = getattr(_arch, name)
-        globals()[name] = val
-        return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__():
-    from aleph_core.research_archive import z3_provers_archive as _arch
-    return sorted(set(globals().keys()) | set(dir(_arch)))

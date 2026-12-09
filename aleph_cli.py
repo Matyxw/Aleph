@@ -32,9 +32,9 @@ SAFE_AUTO_APPROVE_TOOLS = [
     "aleph_verify_and_repair",
     "aleph_analyze_interprocedural_taint",
     "aleph_verify_deep_supabase_rls",
-    "aleph_verify_zero_downtime_ddl",
-    "aleph_build_pagerank_repomap",
-    "aleph_audit_and_repair_design_tokens_wcag",
+    "aleph_run_optimality_tournament",
+    "aleph_git_sovereign_gate_audit",
+    "aleph_visual_browser_audit",
 ]
 
 
@@ -349,7 +349,7 @@ def cmd_test(core_only: bool = False) -> int:
     root_dir = Path(__file__).resolve().parent
     dot_aleph = root_dir / ".aleph"
     dot_tests = dot_aleph / "tests"
-    for p_dir in (root_dir, dot_aleph, dot_aleph / "lib", dot_aleph / "v4_engine", dot_aleph / "scripts", dot_aleph / "hooks", dot_tests):
+    for p_dir in (root_dir, dot_aleph, dot_aleph / "lib", dot_aleph / "scripts", dot_aleph / "hooks", dot_tests):
         if str(p_dir) not in sys.path:
             sys.path.insert(0, str(p_dir))
     suite = unittest.TestSuite()
@@ -357,8 +357,6 @@ def cmd_test(core_only: bool = False) -> int:
     if core_only:
         loader = unittest.TestLoader()
         for tf in sorted(core_dir.glob("test_*.py")):
-            if tf.name == "test_formal_verification.py":
-                continue
             suite.addTests(loader.discover(start_dir=str(core_dir), pattern=tf.name, top_level_dir=str(core_dir)))
     else:
         suite.addTests(unittest.TestLoader().discover(
@@ -470,7 +468,6 @@ def cmd_mine_spec(target_file: str) -> int:
 def cmd_git_gate(
     repo_path: str = ".",
     changed_only: bool = False,
-    include_archive: bool = False,
     explicit_files: Optional[list] = None,
 ) -> int:
     import os
@@ -480,9 +477,7 @@ def cmd_git_gate(
     r_path = Path(repo_path).resolve()
     files_map: Dict[str, str] = {}
     valid_exts = (".py", ".rs", ".ts", ".tsx", ".vba", ".bas")
-    skip_dirs = {"__pycache__", ".git", "node_modules", "target"}
-    if not include_archive:
-        skip_dirs.add("research_archive")
+    skip_dirs = {"__pycache__", ".git", "node_modules", "target", ".venv", "venv", ".pytest_cache"}
 
     if changed_only or explicit_files:
         candidates: list = list(explicit_files or [])
@@ -528,7 +523,7 @@ def cmd_git_gate(
     print(json.dumps({
         "safe_to_commit": report.safe_to_commit,
         "incremental_changed_only": bool(changed_only),
-        "archive_excluded": not include_archive,
+        "archive_excluded": True,
         "inspected_files": report.inspected_files_count,
         "inspected_functions": report.inspected_functions_count,
         "blocking_defects": report.blocking_defects,
@@ -757,13 +752,6 @@ def cmd_mcp_config() -> int:
     return 0
 
 
-def cmd_v4_verify() -> int:
-    """Verifica en vivo los 5 motores de .aleph/v4_engine/."""
-    res = AlephUniversalMCPServer()._dispatch_mcp_tool("aleph_v4_verify_aep_scm_hcm_pqc_and_bft", {})
-    print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0 if res.get("status") == "PASS" else 1
-
-
 def cmd_ide_hook(prompt: str = "Verificar Z3 SMT", command: str = "pytest -q") -> int:
     """Ejecuta los 4 hooks nativos .aleph/hooks/ y validación de limpieza."""
     res = AlephUniversalMCPServer()._dispatch_mcp_tool(
@@ -772,16 +760,6 @@ def cmd_ide_hook(prompt: str = "Verificar Z3 SMT", command: str = "pytest -q") -
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res.get("status") == "PASS" else 1
-
-
-def cmd_swarm_50(duration_seconds: float = 0.05) -> int:
-    """Ejecuta SwarmGovernor50 (.aleph/scripts/swarm_governor_50.py)."""
-    res = AlephUniversalMCPServer()._dispatch_mcp_tool(
-        "aleph_swarm_governor_50_orchestrate",
-        {"num_agents": 50, "duration_seconds": duration_seconds},
-    )
-    print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0 if res.get("status") == "HEALTHY" else 1
 
 
 def cmd_cleanliness(target_dir: str = ".") -> int:
@@ -796,6 +774,9 @@ def cmd_cleanliness(target_dir: str = ".") -> int:
 def cmd_ab_eval(argv_list: Optional[list] = None) -> int:
     """Delega al arnés experimental A/B, al benchmark SOTA integrado o al modo hostil real en disco."""
     args = argv_list if argv_list is not None else sys.argv[2:]
+    if args[:1] == ["--dataset"] or any(a.startswith("--dataset=") for a in args):
+        from ab_eval.real_world_stress import main as stress_main
+        return int(stress_main(args))
     if args in (["--mode", "hostile"], ["--hostile"]):
         from ab_eval.real_world_stress import run_real_world_hostile_benchmark
 
@@ -832,7 +813,7 @@ def cmd_seal_sync(install_dir: Optional[str] = None, skip_tests: bool = False) -
     dot_aleph = repo_root / ".aleph"
     dot_tests = dot_aleph / "tests"
     core_tests = repo_root / "aleph_core" / "tests"
-    for p_dir in (repo_root, dot_aleph, dot_aleph / "lib", dot_aleph / "v4_engine", dot_aleph / "scripts", dot_aleph / "hooks", dot_tests, core_tests):
+    for p_dir in (repo_root, dot_aleph, dot_aleph / "lib", dot_aleph / "scripts", dot_aleph / "hooks", dot_tests, core_tests):
         if str(p_dir) not in sys.path:
             sys.path.insert(0, str(p_dir))
 
@@ -850,7 +831,7 @@ def cmd_seal_sync(install_dir: Optional[str] = None, skip_tests: bool = False) -
     files_map: Dict[str, str] = {}
     for ext in ("*.py", "*.rs", "*.ts", "*.tsx", "*.vba", "*.bas"):
         for f in repo_root.rglob(ext):
-            if any(p in f.parts for p in ("__pycache__", ".git", "node_modules", "target")):
+            if any(p in f.parts for p in ("__pycache__", ".git", "node_modules", "target", ".venv", "venv")):
                 continue
             files_map[str(f.relative_to(repo_root))] = f.read_text(encoding="utf-8", errors="ignore")
     gate_report = GitSovereignGate.audit_files_dict(files_map)
@@ -886,17 +867,19 @@ def cmd_seal_sync(install_dir: Optional[str] = None, skip_tests: bool = False) -
 
     manifest_path = repo_root / ".aleph" / "UNIFIED_GOVERNANCE_MANIFEST.json"
     if manifest_path.exists():
+        from aleph_core.engine import AlephUniversalMCPServer
         gov = json.loads(manifest_path.read_text(encoding="utf-8"))
         gov["total_unit_tests_count"] = total_tests
         gov["core_unit_tests_count"] = core_count
         gov["dot_aleph_unit_tests_count"] = dot_count
+        gov["mcp_tools_count"] = len(AlephUniversalMCPServer().get_tools_manifest())
         StateStore.atomic_write_file(manifest_path, json.dumps(gov, indent=2, ensure_ascii=False) + "\n")
 
-    excluded_parts = {".git", "__pycache__", ".pytest_cache", "runtime"}
+    excluded_parts = {".git", "__pycache__", ".pytest_cache", "runtime", ".venv", "venv", ".mypy_cache", "dist", "build"}
     excluded_rels = {".aleph-cert.json", ".github/workflows/ci.yml"}
     disk_hashes: Dict[str, str] = {}
     for p in sorted(repo_root.rglob("*")):
-        if p.is_file() and not (set(p.parts) & excluded_parts):
+        if p.is_file() and not (set(p.parts) & excluded_parts) and not any(part.endswith(".egg-info") for part in p.parts):
             rel = p.relative_to(repo_root).as_posix()
             if rel not in excluded_rels:
                 disk_hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
@@ -924,14 +907,20 @@ def cmd_seal_sync(install_dir: Optional[str] = None, skip_tests: bool = False) -
             shutil.copy2(src_f, dst_f)
         StateStore.atomic_write_file(inst_root / ".aleph-cert.json", cert_payload)
         for p in list(inst_root.rglob("*")):
-            if p.is_file() and not (set(p.parts) & excluded_parts):
+            if p.is_file() and not (set(p.parts) & excluded_parts) and not any(part.endswith(".egg-info") for part in p.parts):
                 rel = p.relative_to(inst_root).as_posix()
                 if rel not in disk_hashes and rel not in excluded_rels:
                     p.unlink()
+        for d in sorted((x for x in inst_root.rglob("*") if x.is_dir()), key=lambda x: len(x.parts), reverse=True):
+            if not (set(d.parts) & excluded_parts) and not any(part.endswith(".egg-info") for part in d.parts):
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
 
     inst_hashes: Dict[str, str] = {}
     for p in sorted(inst_root.rglob("*")):
-        if p.is_file() and not (set(p.parts) & excluded_parts):
+        if p.is_file() and not (set(p.parts) & excluded_parts) and not any(part.endswith(".egg-info") for part in p.parts):
             rel = p.relative_to(inst_root).as_posix()
             if rel not in excluded_rels:
                 inst_hashes[rel] = hashlib.sha256(p.read_bytes()).hexdigest()
@@ -1055,16 +1044,6 @@ def cmd_mcp_prod_serve() -> int:
     return run_remote_mcp_server(host=host, port=port)
 
 
-def __getattr__(name: str):
-    if name.startswith("cmd_"):
-        from aleph_core.research_archive import cli_archive as _ca
-        if hasattr(_ca, name):
-            val = getattr(_ca, name)
-            globals()[name] = val
-            return val
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "benchmark"
     if cmd == "seal-sync":
@@ -1107,14 +1086,13 @@ if __name__ == "__main__":
     elif cmd == "git-gate":
         gg_args = sys.argv[2:]
         changed_only = "--changed-only" in gg_args
-        include_archive = "--include-archive" in gg_args
         explicit_files = None
         for a in gg_args:
             if a.startswith("--files="):
                 explicit_files = [x.strip() for x in a.split("=", 1)[1].split(",") if x.strip()]
         positional = [a for a in gg_args if not a.startswith("-")]
         target = positional[0] if positional else "."
-        sys.exit(cmd_git_gate(target, changed_only=changed_only, include_archive=include_archive, explicit_files=explicit_files))
+        sys.exit(cmd_git_gate(target, changed_only=changed_only, explicit_files=explicit_files))
     elif cmd == "equiv" and len(sys.argv) > 3:
         sys.exit(cmd_equiv(sys.argv[2], sys.argv[3]))
     elif cmd == "mutate" and len(sys.argv) > 2:
@@ -1135,15 +1113,10 @@ if __name__ == "__main__":
     elif cmd == "mcp-http":
         p = int(sys.argv[2]) if len(sys.argv) > 2 else 8765
         sys.exit(cmd_mcp_http(p))
-    elif cmd == "v4-verify":
-        sys.exit(cmd_v4_verify())
     elif cmd == "ide-hook":
         pr = sys.argv[2] if len(sys.argv) > 2 else "Verificar Z3 SMT"
         cm = sys.argv[3] if len(sys.argv) > 3 else "pytest -q"
         sys.exit(cmd_ide_hook(pr, cm))
-    elif cmd == "swarm-50":
-        dur = float(sys.argv[2]) if len(sys.argv) > 2 else 0.05
-        sys.exit(cmd_swarm_50(dur))
     elif cmd == "cleanliness":
         td = sys.argv[2] if len(sys.argv) > 2 else "."
         sys.exit(cmd_cleanliness(td))
@@ -1172,9 +1145,12 @@ if __name__ == "__main__":
     elif cmd == "mcp-prod-serve":
         sys.exit(cmd_mcp_prod_serve())
     else:
-        from aleph_core.research_archive.cli_archive import dispatch_archived_cli_command
-        rc = dispatch_archived_cli_command(cmd, sys.argv)
-        if rc is not None:
-            sys.exit(rc)
-        print(__doc__)
-        sys.exit(0)
+        active_cmds = (
+            "seal-sync, bitacora-status, bitacora-search, bitacora-enforce, bitacora-learn, "
+            "bitacora-export, omega-self-improve, antigravity-always-on, test, benchmark, verify, "
+            "evolve, mcp-serve, mcp-prod-serve, mcp-http, mcp-config, mcp-client, git-gate, "
+            "cleanliness, ab-eval, visual-audit, studio-status, fetch-hdri, encode-scroll, "
+            "extract-dna, visual-evolve, ide-hook"
+        )
+        print(f"[ERROR] Unknown subcommand '{cmd}'. Active commands: {active_cmds}", file=sys.stderr)
+        sys.exit(2)
