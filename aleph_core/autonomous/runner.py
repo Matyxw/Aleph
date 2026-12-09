@@ -9,6 +9,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -21,8 +22,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+_LOG = logging.getLogger(__name__)
+
+from aleph_core.config import get_runtime_dir
 from aleph_core.engine import ForensicCircuitBreaker
-from aleph_core.memory.bicameral import BicameralMemory
+from aleph_core.memory.bicameral import AlgorithmicRule, BicameralMemory
 from aleph_core.router.cost_router import SovereignCostRouter
 from aleph_core.router.dispatcher import (
     CounterfactualFaultLocalizer,
@@ -34,9 +38,11 @@ from aleph_core.router.dispatcher import (
     TaskContract,
 )
 from aleph_core.router.llm_adapter import Gemini4AsymmetricAdapter
+from aleph_core.router.rlm_offloader import mask_stale_observations
 from aleph_core.sandbox.driver import SandboxResult, create_sandbox_driver
 from aleph_core.security.aegis_shield import AegisShield
 from aleph_core.state.epistemic import EpistemicClaim, EpistemicStatus
+from aleph_core.state.event_log import ExternalEventLog, redact_secrets_text
 from aleph_core.state.store import StateStore
 from aleph_core.verification.z3_prover import CEGISRepairEngine, GitSovereignGate
 
@@ -330,6 +336,7 @@ class AutonomousRunner:
         sandbox_mode: str = "auto",
         provider_mode: str = "auto",
         session_token_budget: int = 24000,
+        event_logs_dir: Optional[str] = None,
     ) -> None:
         resolved_db = db_path or DEFAULT_AUTONOMOUS_DB
         Path(resolved_db).parent.mkdir(parents=True, exist_ok=True)
@@ -339,6 +346,7 @@ class AutonomousRunner:
         self.sandbox_mode = sandbox_mode
         self.provider_mode = provider_mode
         self.session_token_budget = session_token_budget
+        self.event_logs_dir = event_logs_dir or os.path.join(get_runtime_dir(str(REPO_ROOT)), "event_logs")
 
     def _save_wave_checkpoint(
         self,
@@ -564,6 +572,27 @@ class AutonomousRunner:
         fault_localization: Dict[str, Any] = {}
 
         self._upsert_run_record(rid, str(repo_path), goal, "RUNNING", branch, skipped_waves, executed_waves, repair_attempts, {})
+        event_log_session_id = rid
+        elog = ExternalEventLog(logs_root=self.event_logs_dir)
+        elog.emit_event(
+            event_log_session_id,
+            "SESSION_START",
+            {"run_id": rid, "goal": redact_secrets_text(goal), "repo_dir": str(repo_path)},
+        )
+        wave_turns_history: List[Dict[str, Any]] = []
+        obs_mask_stats: Dict[str, Any] = {
+            "turns_total": 0,
+            "turns_masked": 0,
+            "chars_before": 0,
+            "chars_after": 0,
+            "savings_pct": 0.0,
+        }
+
+        def _append_wave_obs(seq_idx: int, action_name: str, obs_obj: Any) -> None:
+            nonlocal wave_turns_history, obs_mask_stats
+            raw_obs = redact_secrets_text(json.dumps(obs_obj, ensure_ascii=False, default=str))
+            wave_turns_history.append({"seq": seq_idx, "action": action_name, "observation": raw_obs})
+            wave_turns_history, obs_mask_stats = mask_stale_observations(wave_turns_history, keep_recent=2)
 
         # ----------------------- OLA 0: PLAN + REGLAS PROACTIVAS -----------------------
         if 0 in completed_ckpts:
@@ -572,10 +601,13 @@ class AutonomousRunner:
             staged_files = dict(ckpt0["staged_files"])
             wave_results.update(ckpt0["results"])
             skipped_waves.append(0)
+            _append_wave_obs(1, "wave0_plan_resumed", wave_results.get("wave0_plan", {}))
         else:
+            elog.emit_event(event_log_session_id, "ACTION_PROPOSED", {"wave_index": 0, "action": "wave0_plan", "goal": redact_secrets_text(goal)})
             if simulate_crash_at_wave == 0:
                 self._save_wave_checkpoint(rid, 0, "CRASHED", waves[0], envelopes, staged_files, wave_results, sandbox.isolation_tier)
                 self._upsert_run_record(rid, str(repo_path), goal, "CRASHED", branch, skipped_waves, executed_waves, repair_attempts, {})
+                elog.emit_event(event_log_session_id, "CRASH", {"wave_index": 0, "error": f"Simulated crash at wave 0 for run {rid}"})
                 raise AutonomousWaveCrashSimulated(f"Simulated crash at wave 0 for run {rid}")
 
             plan_receipt = adapter.execute_node(
@@ -619,6 +651,9 @@ class AutonomousRunner:
             wave_results["wave0_plan"] = wave0_out
             executed_waves.append(0)
             self._save_wave_checkpoint(rid, 0, "COMPLETED", waves[0], envelopes, staged_files, wave_results, sandbox.isolation_tier)
+            elog.emit_event(event_log_session_id, "TOOL_RESULT", {"wave_index": 0, "tool_name": "wave0_plan", "exit_code": 0, "proactive_modified": proactive_modified})
+            elog.emit_event(event_log_session_id, "CHECKPOINT", {"wave_index": 0, "cas_root": env0.to_dict().get("cas_sha256", ""), "completed_steps": list(executed_waves)})
+            _append_wave_obs(1, "wave0_plan", {"wave0_out": wave0_out, "files": sorted(base_files.keys())[:20]})
 
         # ----------------------- OLA 1: SANDBOX VERIFY + CEGIS/AST REPAIR -----------------------
         if 1 in completed_ckpts:
@@ -627,10 +662,13 @@ class AutonomousRunner:
             staged_files = dict(ckpt1["staged_files"])
             wave_results.update(ckpt1["results"])
             skipped_waves.append(1)
+            _append_wave_obs(2, "wave1_resumed", wave_results.get("wave1_execute_repair", {}))
         else:
+            elog.emit_event(event_log_session_id, "ACTION_PROPOSED", {"wave_index": 1, "action": "sandbox_verify_and_repair", "cmd": redact_secrets_text(cmd)})
             if simulate_crash_at_wave == 1:
                 self._save_wave_checkpoint(rid, 1, "CRASHED", waves[1], envelopes, staged_files, wave_results, sandbox.isolation_tier)
                 self._upsert_run_record(rid, str(repo_path), goal, "CRASHED", branch, skipped_waves, executed_waves, repair_attempts, {})
+                elog.emit_event(event_log_session_id, "CRASH", {"wave_index": 1, "error": f"Simulated crash at wave 1 for run {rid}"})
                 raise AutonomousWaveCrashSimulated(f"Simulated crash at wave 1 for run {rid}")
 
             overlay_only = {k: v for k, v in staged_files.items() if base_files.get(k) != v}
@@ -755,6 +793,16 @@ class AutonomousRunner:
                         rid, str(repo_path), goal, "ABORTED_CIRCUIT_BREAKER", branch,
                         skipped_waves, executed_waves, repair_attempts, adapter.get_telemetry_summary(),
                     )
+                    elog.emit_event(
+                        event_log_session_id,
+                        "CRASH",
+                        {
+                            "wave_index": 1,
+                            "status": "ABORTED_CIRCUIT_BREAKER",
+                            "detail": redact_secrets_text((sb_res.stderr or sb_res.stdout)[:500]),
+                        },
+                    )
+                    elog.emit_event(event_log_session_id, "SESSION_END", {"status": "ABORTED_CIRCUIT_BREAKER"})
                     return {
                         "run_id": rid,
                         "success": False,
@@ -765,6 +813,9 @@ class AutonomousRunner:
                         "fault_localization": fault_localization,
                         "skipped_waves": skipped_waves,
                         "executed_waves": executed_waves,
+                        "observation_masking_stats": obs_mask_stats,
+                        "event_log_session_id": event_log_session_id,
+                        "event_logs_dir": str(elog.logs_root),
                     }
 
             wave1_out = {
@@ -787,6 +838,17 @@ class AutonomousRunner:
             wave_results["wave1_execute_repair"] = wave1_out
             executed_waves.append(1)
             self._save_wave_checkpoint(rid, 1, "COMPLETED", waves[1], envelopes, staged_files, wave_results, sandbox.isolation_tier)
+            elog.emit_event(
+                event_log_session_id,
+                "TOOL_RESULT",
+                {"wave_index": 1, "tool_name": "sandbox_verify_and_repair", "exit_code": sb_res.exit_code, "repair_attempts": repair_attempts},
+            )
+            elog.emit_event(
+                event_log_session_id,
+                "CHECKPOINT",
+                {"wave_index": 1, "cas_root": sb_res.artifacts_cas_sha256, "completed_steps": list(executed_waves)},
+            )
+            _append_wave_obs(2, "wave1_execute_repair", {"wave1_out": wave1_out, "cegis": cegis_reports})
 
         # ----------------------- OLA 2: GIT SOVEREIGN GATE Z3 + CAS + RAMA AISLADA -----------------------
         delivery_info: Dict[str, Any] = {}
@@ -799,10 +861,13 @@ class AutonomousRunner:
             skipped_waves.append(2)
             delivery_info = wave_results.get("wave2_gate_deliver", {}).get("delivery_info", {})
             cas_commit_report = wave_results.get("wave2_gate_deliver", {}).get("cas_commit", {})
+            _append_wave_obs(3, "wave2_resumed", wave_results.get("wave2_gate_deliver", {}))
         else:
+            elog.emit_event(event_log_session_id, "ACTION_PROPOSED", {"wave_index": 2, "action": "git_gate_and_branch_delivery", "branch": branch})
             if simulate_crash_at_wave == 2:
                 self._save_wave_checkpoint(rid, 2, "CRASHED", waves[2], envelopes, staged_files, wave_results, sandbox.isolation_tier)
                 self._upsert_run_record(rid, str(repo_path), goal, "CRASHED", branch, skipped_waves, executed_waves, repair_attempts, {})
+                elog.emit_event(event_log_session_id, "CRASH", {"wave_index": 2, "error": f"Simulated crash at wave 2 for run {rid}"})
                 raise AutonomousWaveCrashSimulated(f"Simulated crash at wave 2 for run {rid}")
 
             # Auditar todos los archivos Python de código productivo (y modificados) con GitSovereignGate Z3
@@ -817,12 +882,17 @@ class AutonomousRunner:
                     rid, str(repo_path), goal, "BLOCKED_GIT_GATE", branch,
                     skipped_waves, executed_waves, repair_attempts, adapter.get_telemetry_summary(),
                 )
+                elog.emit_event(event_log_session_id, "VERIFY_PROOF", {"passed": False, "reward": 0.0, "summary": "BLOCKED_GIT_GATE"})
+                elog.emit_event(event_log_session_id, "SESSION_END", {"status": "BLOCKED_GIT_GATE"})
                 return {
                     "run_id": rid,
                     "success": False,
                     "status": "BLOCKED_GIT_GATE",
                     "blocking_defects": gate_report.blocking_defects,
                     "polyglot_violations": gate_report.polyglot_violations,
+                    "observation_masking_stats": obs_mask_stats,
+                    "event_log_session_id": event_log_session_id,
+                    "event_logs_dir": str(elog.logs_root),
                 }
 
             tx = EphemeralCASWorktreeTransaction(base_files)
@@ -830,11 +900,16 @@ class AutonomousRunner:
                 if base_files.get(rel) != src:
                     st = tx.stage_agent_patch("wave1_execute_repair", rel, src)
                     if not st.get("staged"):
+                        elog.emit_event(event_log_session_id, "CRASH", {"wave_index": 2, "status": "CAS_MERGE_CONFLICT"})
+                        elog.emit_event(event_log_session_id, "SESSION_END", {"status": "CAS_MERGE_CONFLICT"})
                         return {
                             "run_id": rid,
                             "success": False,
                             "status": "CAS_MERGE_CONFLICT",
                             "detail": st,
+                            "observation_masking_stats": obs_mask_stats,
+                            "event_log_session_id": event_log_session_id,
+                            "event_logs_dir": str(elog.logs_root),
                         }
             cas_commit_report = tx.commit_all()
 
@@ -868,6 +943,26 @@ class AutonomousRunner:
             wave_results["wave2_gate_deliver"] = wave2_out
             executed_waves.append(2)
             self._save_wave_checkpoint(rid, 2, "COMPLETED", waves[2], envelopes, staged_files, wave_results, sandbox.isolation_tier)
+            elog.emit_event(
+                event_log_session_id,
+                "CHECKPOINT",
+                {"wave_index": 2, "cas_root": str(cas_commit_report.get("commit_sha256") or ""), "completed_steps": list(executed_waves)},
+            )
+            _append_wave_obs(3, "wave2_gate_deliver", wave2_out)
+            chosen_diff_summary = "\n".join(f"+++ b/{k}" for k in sorted(changed_files.keys()))[:800]
+            elog.emit_event(
+                event_log_session_id,
+                "VERIFY_PROOF",
+                {
+                    "passed": True,
+                    "proof_hash": str(cas_commit_report.get("commit_sha256") or ""),
+                    "reward": 1.0,
+                    "chosen_diff": chosen_diff_summary,
+                    "rejected_diff": "",
+                    "summary": redact_secrets_text(f"Completed autonomous run {rid}"),
+                },
+            )
+            elog.emit_event(event_log_session_id, "SESSION_END", {"status": "COMPLETED", "delivery_branch": branch})
 
         telemetry = adapter.get_telemetry_summary()
         self._upsert_run_record(
@@ -907,6 +1002,9 @@ class AutonomousRunner:
             "envelopes": envelopes,
             "dag_compute_allocation": dag_compute_alloc,
             "llm_telemetry": telemetry,
+            "observation_masking_stats": obs_mask_stats,
+            "event_log_session_id": event_log_session_id,
+            "event_logs_dir": str(elog.logs_root),
         }
 
 

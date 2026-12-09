@@ -103,7 +103,7 @@ class RLMContextOffloader:
             files_str = ", ".join(names) if names else "blob.txt"
             return (
                 f"[RLM-WS] id={workspace_id} chars={total_chars} lines={total_lines} "
-                f"files=[{files_str}] | ops: slice_lines, grep_pattern, extract_python_symbols, recursive_map_reduce"
+                f"files=[{files_str}] | ops: slice_lines, grep_pattern, extract_symbols, recursive_map_reduce"
             )
 
         top_names = [n[:48] for n in file_names[:5]]
@@ -114,7 +114,7 @@ class RLMContextOffloader:
         if estimate_bpe_tokens(brief) > self.MAX_HANDLE_BPE_TOKENS:
             brief = (
                 f"[RLM-WS] id={workspace_id} chars={total_chars} lines={total_lines} | "
-                f"ops: slice_lines, grep_pattern, extract_python_symbols, recursive_map_reduce"
+                f"ops: slice_lines, grep_pattern, extract_symbols, recursive_map_reduce"
             )
         return brief, estimate_bpe_tokens(brief)
 
@@ -310,6 +310,18 @@ class RLMContextOffloader:
 
         _visit(tree)
         return symbols
+
+    def extract_symbols(self, workspace_id: str, file_rel: str = "blob.txt") -> List[Dict[str, Any]]:
+        """Extrae símbolos políglotas (Py/TS/TSX/JS/Rust/Go/SQL) delegando a polyglot_lsp."""
+        from dataclasses import asdict
+        from aleph_core.router.polyglot_lsp import extract_symbols_from_source
+
+        ws = self._ws_dir(workspace_id)
+        target = _validate_relpath(file_rel, ws)
+        if not target.is_file():
+            raise RLMWorkspaceError(f"File missing in workspace: {file_rel}")
+        src = target.read_text(encoding="utf-8", errors="ignore")
+        return [asdict(sym) for sym in extract_symbols_from_source(src, file_rel)]
 
     def recursive_map_reduce(
         self,

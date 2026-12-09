@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sys
 import time
 import uuid
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+_LOG = logging.getLogger(__name__)
 
 from aleph_core.evolution.demiurgo_loop import (
     ParetoRegressionEvolutionGate,
@@ -23,6 +26,12 @@ from aleph_core.evolution.demiurgo_loop import (
 )
 from aleph_core.memory.bicameral import AlgorithmicRule, BicameralMemory, KnowledgeNode
 from aleph_core.security.aegis_shield import AegisShield
+from aleph_core.security.immutable_boundary import (
+    ImmutableBoundaryViolation,
+    assert_mutable_surface,
+    compute_boundary_manifest,
+    guarded_atomic_write,
+)
 from aleph_core.state.epistemic import EpistemicStatus
 from aleph_core.state.store import StateStore
 
@@ -41,6 +50,8 @@ class GEPAMutationCandidate:
     token_efficiency_score: float
     has_quadratic_loop: bool = False
     rationale: str = ""
+    target_file: Optional[str] = None
+    patch_path: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -205,8 +216,8 @@ class GEPAReflectiveOptimizer:
                             "payload": claim.payload,
                             "proof_output": claim.proof_output or "",
                         })
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _LOG.debug("GEPA ingest_failure_traces skipped session_db %s: %s", self.session_db_path, exc)
         return traces
 
     def synthesize_candidates(self, traces: List[Dict[str, Any]]) -> List[GEPAMutationCandidate]:
@@ -311,7 +322,30 @@ class GEPAReflectiveOptimizer:
                 )
         return candidates
 
-    def evaluate_candidate(self, cand: GEPAMutationCandidate) -> GEPAParetoEvaluation:
+    def evaluate_candidate(
+        self,
+        cand: GEPAMutationCandidate,
+        repo_root: Optional[str] = None,
+    ) -> GEPAParetoEvaluation:
+        target_path = cand.target_file or cand.patch_path
+        if target_path:
+            root_dir = str(repo_root or REPO_ROOT)
+            try:
+                assert_mutable_surface(target_path, root_dir)
+            except ImmutableBoundaryViolation as exc:
+                return GEPAParetoEvaluation(
+                    rule_id=cand.rule.rule_id,
+                    approved=False,
+                    aegis_safe=True,
+                    pareto_dominant=False,
+                    golden_no_regression=False,
+                    regression_rate_pct=100.0,
+                    pass_at_1_score=cand.pass_at_1_gain,
+                    efficiency_score=cand.token_efficiency_score,
+                    safety_score=0.0,
+                    rejection_reason=f"REJECTED_LAYER0_BOUNDARY: {exc}",
+                )
+
         directive = cand.rule.format_directive()
         aegis_report = AegisShield.scan_text(directive)
         if not aegis_report.safe:
@@ -360,27 +394,63 @@ class GEPAReflectiveOptimizer:
             rejection_reason=reason,
         )
 
+    def apply_file_mutation(
+        self,
+        target_file: str,
+        new_content: str,
+        repo_root: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Aplica una mutación de archivo validando estrictamente la Frontera Inmutable Capa 0."""
+        root_dir = str(repo_root or REPO_ROOT)
+        manifest = compute_boundary_manifest(root_dir)
+        assert_mutable_surface(target_file, root_dir)
+        written_path = guarded_atomic_write(target_file, new_content, root_dir)
+        return {
+            "applied": True,
+            "written_path": written_path,
+            "boundary_root_sha256": manifest["root_sha256"],
+        }
+
     def evolve_from_traces(
         self,
         extra_candidates: Optional[List[GEPAMutationCandidate]] = None,
         include_session_db: bool = True,
         apply_promotions: bool = True,
+        repo_root: Optional[str] = None,
     ) -> Dict[str, Any]:
         traces = self.ingest_failure_traces(include_session_db=include_session_db)
         candidates = self.synthesize_candidates(traces)
         if extra_candidates:
             candidates.extend(extra_candidates)
 
+        root_dir = str(repo_root or REPO_ROOT)
+        boundary_root_sha256 = compute_boundary_manifest(root_dir)["root_sha256"]
         promoted: List[Dict[str, Any]] = []
         rejected: List[Dict[str, Any]] = []
         evaluations: List[Dict[str, Any]] = []
 
         for cand in candidates:
-            ev = self.evaluate_candidate(cand)
+            target_path = cand.target_file or cand.patch_path
+            if target_path:
+                try:
+                    assert_mutable_surface(target_path, root_dir)
+                except ImmutableBoundaryViolation as exc:
+                    rejected.append({
+                        "rule_id": cand.rule.rule_id,
+                        "status": "REJECTED_LAYER0_BOUNDARY",
+                        "reason": f"REJECTED_LAYER0_BOUNDARY: {exc}",
+                        "aegis_safe": True,
+                        "regression_rate_pct": 100.0,
+                        "boundary_root_sha256": boundary_root_sha256,
+                    })
+                    continue
+
+            ev = self.evaluate_candidate(cand, repo_root=root_dir)
             evaluations.append(ev.to_dict())
             if not ev.approved:
                 rejected.append({
                     "rule_id": cand.rule.rule_id,
+                    "status": "REJECTED",
                     "reason": ev.rejection_reason,
                     "aegis_safe": ev.aegis_safe,
                     "regression_rate_pct": ev.regression_rate_pct,
@@ -401,6 +471,8 @@ class GEPAReflectiveOptimizer:
                 )
                 post_json, post_sha = _capture_rules_snapshot(self.store)
                 mut_id = f"mut_{cand.rule.rule_id}_{uuid.uuid4().hex[:8]}"
+                ev_payload = ev.to_dict()
+                ev_payload["boundary_root_sha256"] = boundary_root_sha256
                 with self.store._connection() as conn:
                     conn.execute(
                         """
@@ -417,7 +489,7 @@ class GEPAReflectiveOptimizer:
                             pre_sha,
                             post_json,
                             post_sha,
-                            json.dumps(ev.to_dict(), sort_keys=True),
+                            json.dumps(ev_payload, sort_keys=True),
                             ev.regression_rate_pct,
                             time.time(),
                         ),
@@ -430,6 +502,7 @@ class GEPAReflectiveOptimizer:
                     "superseded_rules": superseded,
                     "pre_snapshot_sha256": pre_sha,
                     "post_snapshot_sha256": post_sha,
+                    "boundary_root_sha256": boundary_root_sha256,
                     "regression_rate_pct": ev.regression_rate_pct,
                 })
 
@@ -438,6 +511,7 @@ class GEPAReflectiveOptimizer:
             "candidates_evaluated": len(candidates),
             "promoted_count": len(promoted),
             "rejected_count": len(rejected),
+            "boundary_root_sha256": boundary_root_sha256,
             "promoted": promoted,
             "rejected": rejected,
             "evaluations": evaluations,

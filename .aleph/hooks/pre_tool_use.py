@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import sys
 from typing import Any, Dict, List, Optional
+
+_LOG = logging.getLogger(__name__)
 
 
 DESTRUCTIVE_SHELL_PATTERNS = (
@@ -137,13 +141,54 @@ def evaluate_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
         blocked = True
         reasons.extend(aegis_cmd_findings)
 
+    target_path = str(
+        payload.get("file_path") or payload.get("path") or payload.get("target_file") or payload.get("Path") or ""
+    ).strip()
+    actor_role = str(payload.get("actor_role") or "").strip()
+    is_autonomous = (
+        actor_role in {"autonomous_worker", "subagent", "auto_evolver", "harness2", "gepa"}
+        or payload.get("enforce_layer0") is True
+        or os.environ.get("ALEPH_ENFORCE_LAYER0_STRICT", "").strip() == "1"
+    )
+    layer0_blocked = False
+    layer0_advisory: Optional[str] = None
+    repo_root = Path(__file__).resolve().parents[2]
+    if target_path:
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        try:
+            from aleph_core.security.immutable_boundary import (
+                IMMUTABLE_LAYER0_RELPATHS,
+                ImmutableBoundaryViolation,
+                assert_mutable_surface,
+                canonicalize_repo_path,
+            )
+
+            if is_autonomous:
+                assert_mutable_surface(target_path, str(repo_root))
+            else:
+                _, rel_posix = canonicalize_repo_path(target_path, str(repo_root))
+                rel_norm = rel_posix.lower() if os.name == "nt" else rel_posix
+                protected = {p.lower() if os.name == "nt" else p for p in IMMUTABLE_LAYER0_RELPATHS}
+                if rel_norm in protected:
+                    layer0_advisory = "Editing Layer 0 security file in interactive mode"
+        except ImmutableBoundaryViolation as exc:
+            if is_autonomous:
+                blocked = True
+                layer0_blocked = True
+                reasons.append(f"LAYER0_IMMUTABLE_BOUNDARY_BLOCKED: {exc}")
+            else:
+                _LOG.debug("Interactive path outside Layer 0 repo scope: %s", exc)
+        except Exception as exc:
+            _LOG.debug("Layer 0 guard check skipped: %s", exc)
+
     if code_content:
         for pat, msg in FORBIDDEN_CODE_PATTERNS:
             if re.search(pat, code_content, re.IGNORECASE):
                 blocked = True
                 reasons.append(msg)
 
-        file_path_str = str(payload.get("file_path", payload.get("Path", "")) or "")
+        file_path_str = target_path
         if _is_ui_target(file_path_str, payload):
             for pat, msg in UI_ANTI_SLOP_PATTERNS:
                 if re.search(pat, code_content, re.IGNORECASE):
@@ -161,12 +206,16 @@ def evaluate_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
                 blocked = True
                 reasons.append(ast_err)
 
-    return {
+    result: Dict[str, Any] = {
         "allowed": not blocked,
         "exit_code": 2 if blocked else 0,
         "hook": "PreToolUse",
         "reasons": reasons,
+        "layer0_blocked": layer0_blocked,
     }
+    if layer0_advisory is not None:
+        result["layer0_advisory"] = layer0_advisory
+    return result
 
 
 def main() -> int:

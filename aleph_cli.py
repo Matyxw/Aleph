@@ -774,7 +774,7 @@ def cmd_cleanliness(target_dir: str = ".") -> int:
 def cmd_ab_eval(argv_list: Optional[list] = None) -> int:
     """Delega al arnés experimental A/B, al benchmark SOTA integrado o al modo hostil real en disco."""
     args = argv_list if argv_list is not None else sys.argv[2:]
-    if args[:1] == ["--dataset"] or any(a.startswith("--dataset=") for a in args):
+    if any(a == "--dataset" or a.startswith("--dataset=") for a in args):
         from ab_eval.real_world_stress import main as stress_main
         return int(stress_main(args))
     if args in (["--mode", "hostile"], ["--hostile"]):
@@ -1264,7 +1264,41 @@ def cmd_autoresearch(argv: Optional[List[str]] = None) -> int:
             out["results_tsv_lines"] = tsv_out.read_text(encoding="utf-8").splitlines()
             print(json.dumps(out, indent=2, ensure_ascii=False))
             return 0
-    print(f"[ERROR] Unknown autoresearch action '{action}'; expected status|demo", file=sys.stderr)
+    if action == "run":
+        import argparse
+        from aleph_core.evolution.live_proposer import LiveLLMHarnessProposer
+
+        ap = argparse.ArgumentParser(prog="aleph autoresearch run")
+        ap.add_argument("--target", required=True)
+        ap.add_argument("--eval", dest="eval_script", required=True)
+        ap.add_argument("--program", required=True)
+        ap.add_argument("--repo", default=".")
+        ap.add_argument("--provider", default="auto")
+        ap.add_argument("--max-iters", type=int, default=5)
+        ns = ap.parse_args(raw_args[1:])
+        repo_abs = str(Path(ns.repo).resolve())
+        spec = RatchetSpec(
+            repo_root=repo_abs,
+            target_file=ns.target,
+            evaluator_path=ns.eval_script,
+            evaluator_cmd=[sys.executable, "-B", ns.eval_script],
+            program_md=ns.program,
+            direction="minimize",
+            max_iterations=max(1, int(ns.max_iters)),
+        )
+        proposer = LiveLLMHarnessProposer(provider=ns.provider)
+        report = AutoResearchRatchet(spec).run(proposer.make_ratchet_proposer(repo_abs, ns.target))
+        out = asdict(report)
+        out["proposer_stats"] = {
+            "provider": ns.provider,
+            "last_backend_used": proposer.last_backend_used,
+            "blocked_layer0_attempts": proposer.blocked_layer0_attempts,
+            "rejected_proposals": proposer.rejected_proposals,
+            "accepted_proposals": proposer.accepted_proposals,
+        }
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+    print(f"[ERROR] Unknown autoresearch action '{action}'; expected status|demo|run", file=sys.stderr)
     return 2
 
 
@@ -1280,13 +1314,14 @@ def cmd_harness2(argv: Optional[List[str]] = None) -> int:
         ReplayCase,
         SurfaceEdit,
     )
-    from aleph_core.security.immutable_boundary import compute_boundary_manifest
+    from aleph_core.security.immutable_boundary import IMMUTABLE_LAYER0_RELPATHS, compute_boundary_manifest
 
     raw_args = list(sys.argv[2:] if argv is None else argv)
     p = argparse.ArgumentParser(prog="aleph harness2")
     sub = p.add_subparsers(dest="subcmd", required=True)
     sub.add_parser("status")
     sub.add_parser("demo")
+    sub.add_parser("backends")
     pt = sub.add_parser("traces")
     pt.add_argument("--run-id", default=None)
     pt.add_argument("--grep", default=None)
@@ -1295,6 +1330,17 @@ def cmd_harness2(argv: Optional[List[str]] = None) -> int:
 
     ns = p.parse_args(raw_args)
     repo_root = str(Path(__file__).resolve().parent)
+
+    if ns.subcmd == "backends":
+        from aleph_core.evolution.live_proposer import detect_live_llm_backends
+
+        manifest = compute_boundary_manifest(repo_root)
+        print(json.dumps({
+            "llm_backends": detect_live_llm_backends(),
+            "layer0_root_sha256": manifest["root_sha256"],
+            "layer0_protected_files": sorted(IMMUTABLE_LAYER0_RELPATHS),
+        }, indent=2, ensure_ascii=False))
+        return 0
 
     if ns.subcmd == "status":
         rt = Path(get_runtime_dir(repo_root))
@@ -1510,6 +1556,68 @@ def cmd_export_rl(argv: Optional[List[str]] = None) -> int:
     return 0
 
 
+def cmd_lsp(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para inteligencia semántica políglota, callers, co-cambio Git y diagnósticos."""
+    import argparse
+    from dataclasses import asdict
+    from aleph_core.router.polyglot_lsp import (
+        compute_git_cochange_graph,
+        extract_symbols_from_source,
+        find_symbol_callers,
+        run_polyglot_diagnostics,
+    )
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph lsp")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    ps = sub.add_parser("symbols")
+    ps.add_argument("file_path")
+
+    pc = sub.add_parser("callers")
+    pc.add_argument("symbol_name")
+    pc.add_argument("repo_root", nargs="?", default=".")
+
+    pg = sub.add_parser("cochange")
+    pg.add_argument("target_file")
+    pg.add_argument("--repo", default=".")
+    pg.add_argument("--commits", type=int, default=150)
+
+    pd = sub.add_parser("diagnose")
+    pd.add_argument("target")
+    pd.add_argument("--repo", default=".")
+
+    ns = p.parse_args(raw_args)
+    if ns.subcmd == "symbols":
+        fpath = Path(ns.file_path)
+        if not fpath.is_file():
+            print(json.dumps({"error": f"File not found: {ns.file_path}"}), file=sys.stderr)
+            return 1
+        src = fpath.read_text(encoding="utf-8", errors="ignore")
+        syms = [asdict(s) for s in extract_symbols_from_source(src, fpath.as_posix())]
+        print(json.dumps({"file_rel": fpath.as_posix(), "count": len(syms), "symbols": syms}, indent=2, ensure_ascii=False))
+        return 0
+    if ns.subcmd == "callers":
+        res = find_symbol_callers(str(Path(ns.repo_root).resolve()), ns.symbol_name)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    if ns.subcmd == "cochange":
+        res = compute_git_cochange_graph(str(Path(ns.repo).resolve()), max_commits=ns.commits, target_file=ns.target_file)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+    diag = run_polyglot_diagnostics([ns.target], str(Path(ns.repo).resolve()))
+    print(json.dumps(diag, indent=2, ensure_ascii=False))
+    return 0 if diag.get("passed") else 1
+
+
+def cmd_llm_backends() -> int:
+    """Imprime detección honesta de backends LLM en vivo (Gemini 4 API + Ollama local)."""
+    from aleph_core.evolution.live_proposer import detect_live_llm_backends
+
+    print(json.dumps(detect_live_llm_backends(), indent=2, ensure_ascii=False))
+    return 0
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "benchmark"
     if cmd == "seal-sync":
@@ -1626,13 +1734,18 @@ if __name__ == "__main__":
         sys.exit(cmd_heartbeat())
     elif cmd == "export-rl":
         sys.exit(cmd_export_rl())
+    elif cmd == "lsp":
+        sys.exit(cmd_lsp())
+    elif cmd == "llm-backends":
+        sys.exit(cmd_llm_backends())
     else:
         active_cmds = (
             "seal-sync, bitacora-status, bitacora-search, bitacora-enforce, bitacora-learn, "
             "bitacora-export, omega-self-improve, antigravity-always-on, test, benchmark, verify, "
             "evolve, mcp-serve, mcp-prod-serve, mcp-http, mcp-config, mcp-client, git-gate, "
             "cleanliness, ab-eval, visual-audit, studio-status, fetch-hdri, encode-scroll, "
-            "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch, harness2, rlm, instinct, heartbeat, export-rl"
+            "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch, harness2, rlm, "
+            "instinct, heartbeat, export-rl, lsp, llm-backends"
         )
         print(f"[ERROR] Unknown subcommand '{cmd}'. Active commands: {active_cmds}", file=sys.stderr)
         sys.exit(2)

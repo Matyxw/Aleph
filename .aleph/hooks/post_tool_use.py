@@ -100,6 +100,35 @@ def evaluate_post_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
             res["rlm_handle_brief"] = ws["handle_brief"]
         except Exception as exc:
             _LOG.debug("RLM offload in PostToolUse skipped cleanly: %s", exc)
+
+    session_id = str(payload.get("session_id") or "").strip()
+    if session_id and os.environ.get("ALEPH_DISABLE_EVENT_LOG", "").strip() != "1":
+        repo_root = Path(__file__).resolve().parents[2]
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        try:
+            from aleph_core.config import get_runtime_dir
+            from aleph_core.state.event_log import ExternalEventLog
+
+            logs_root = str(
+                payload.get("event_logs_dir") or os.path.join(get_runtime_dir(str(repo_root)), "event_logs")
+            )
+            elog = ExternalEventLog(logs_root=logs_root)
+            evt = elog.emit_event(
+                session_id,
+                "TOOL_RESULT",
+                {
+                    "tool_name": str(payload.get("tool_name") or "tool"),
+                    "exit_code": int(payload.get("exit_code", 0) or 0),
+                    "rlm_offloaded": bool(res.get("rlm_offloaded", False)),
+                    "rlm_workspace_id": res.get("rlm_workspace_id"),
+                    "preview": out[:500],
+                },
+            )
+            res["event_log_emitted"] = True
+            res["event_log_head_sha256"] = evt["event_sha256"]
+        except Exception as exc:
+            _LOG.debug("EventLog emission in PostToolUse skipped cleanly: %s", exc)
     return res
 
 

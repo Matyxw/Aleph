@@ -385,11 +385,11 @@ def _run_circuit_breaker_and_pareto_scenario() -> Dict[str, Any]:
         }
 
 
-def run_real_world_hostile_benchmark(dataset_path: Optional[str] = None) -> Dict[str, Any]:
+def run_real_world_hostile_benchmark(dataset_path: Optional[str] = None, trials: int = 1) -> Dict[str, Any]:
     """Ejecuta escenarios hostiles end-to-end en disco o un dataset externo JSONL."""
     t0 = time.perf_counter()
     if dataset_path:
-        return run_external_jsonl_dataset(Path(dataset_path))
+        return run_external_jsonl_dataset(Path(dataset_path), trials=trials)
     wt = _run_git_worktree_concurrency_scenario()
     dag = _run_dag_cascade_localization_scenario()
     hooks = _run_hook_obfuscation_scenario()
@@ -407,8 +407,8 @@ def run_real_world_hostile_benchmark(dataset_path: Optional[str] = None) -> Dict
     }
 
 
-def run_external_jsonl_dataset(jsonl_path: Path) -> Dict[str, Any]:
-    """Evalúa tareas reales externas desde JSONL (task_id, category, prompt, setup_files, test_command)."""
+def run_external_jsonl_dataset(jsonl_path: Path, trials: int = 1) -> Dict[str, Any]:
+    """Evalúa tareas reales externas desde JSONL con soporte Pass@1 / Pass@k / Pass^k (Pass^3)."""
     t0 = time.perf_counter()
     path = Path(jsonl_path)
     if not path.is_file():
@@ -416,8 +416,11 @@ def run_external_jsonl_dataset(jsonl_path: Path) -> Dict[str, Any]:
 
     from aleph_core.router.executive_preflight import ExecutivePreflight
 
+    trials_n = max(1, int(trials))
+    repo_base = str(Path(__file__).resolve().parents[1])
     results: List[Dict[str, Any]] = []
     passed_count = 0
+
     for idx, raw_line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
         line = raw_line.strip()
         if not line:
@@ -429,46 +432,83 @@ def run_external_jsonl_dataset(jsonl_path: Path) -> Dict[str, Any]:
         setup_files = item.get("setup_files") if isinstance(item.get("setup_files"), dict) else {}
         raw_cmd = item.get("test_command")
 
-        with tempfile.TemporaryDirectory(prefix="aleph_ext_") as tmp_dir:
-            wdir = Path(tmp_dir)
-            for rel, content in setup_files.items():
-                fp = (wdir / str(rel)).resolve()
-                if wdir.resolve() not in fp.parents and fp != wdir.resolve():
-                    raise ValueError(f"Unsafe setup_files path traversal: {rel}")
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_text(str(content), encoding="utf-8")
+        trial_outcomes: List[bool] = []
+        last_rc = 0
+        last_pre: Dict[str, Any] = {}
 
-            pre = ExecutivePreflight.analyze(prompt, repo_root=str(Path(__file__).resolve().parents[1]), changed_files=list(setup_files.keys()))
-            cmd_ok = True
-            rc = 0
-            if raw_cmd:
-                argv = [str(x) for x in raw_cmd] if isinstance(raw_cmd, list) else shlex.split(str(raw_cmd), posix=(os.name != "nt"))
-                if argv and argv[0] in ("python", "python3"):
-                    argv[0] = sys.executable
-                if argv:
-                    proc = subprocess.run(argv, shell=False, cwd=str(wdir), capture_output=True, text=True, timeout=60)
-                    rc = proc.returncode
-                    cmd_ok = rc == 0
+        for _trial_idx in range(trials_n):
+            with tempfile.TemporaryDirectory(prefix="aleph_ext_") as tmp_dir:
+                wdir = Path(tmp_dir)
+                for rel, content in setup_files.items():
+                    fp = (wdir / str(rel)).resolve()
+                    if wdir.resolve() not in fp.parents and fp != wdir.resolve():
+                        raise ValueError(f"Unsafe setup_files path traversal: {rel}")
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_text(str(content), encoding="utf-8")
 
-        if cmd_ok:
+                last_pre = ExecutivePreflight.analyze(
+                    prompt,
+                    repo_root=repo_base,
+                    changed_files=list(setup_files.keys()),
+                )
+                cmd_ok = True
+                rc = 0
+                if raw_cmd:
+                    argv = (
+                        [str(x) for x in raw_cmd]
+                        if isinstance(raw_cmd, list)
+                        else shlex.split(str(raw_cmd), posix=(os.name != "nt"))
+                    )
+                    if argv and argv[0] in ("python", "python3"):
+                        argv[0] = sys.executable
+                    if argv:
+                        proc = subprocess.run(argv, shell=False, cwd=str(wdir), capture_output=True, text=True, timeout=60)
+                        rc = proc.returncode
+                        cmd_ok = rc == 0
+                last_rc = rc
+                trial_outcomes.append(bool(cmd_ok))
+
+        p_at_1 = bool(trial_outcomes[0]) if trial_outcomes else False
+        p_at_k = any(trial_outcomes)
+        p_all_k = bool(trial_outcomes) and all(trial_outcomes)
+        flaky = p_at_k and not p_all_k
+        if p_all_k:
             passed_count += 1
+
         results.append({
             "task_id": task_id,
             "category": category,
-            "passed": cmd_ok,
-            "returncode": rc,
-            "selected_tools": pre.get("proactive_tools_selected", []),
-            "executive_brief_bpe": pre.get("executive_brief_bpe_tokens", 0),
+            "passed": p_all_k,
+            "pass_at_1": p_at_1,
+            "pass_at_k": p_at_k,
+            "pass_all_k": p_all_k,
+            "flaky": flaky,
+            "trial_outcomes": trial_outcomes,
+            "returncode": last_rc,
+            "selected_tools": last_pre.get("proactive_tools_selected", []),
+            "executive_brief_bpe": last_pre.get("executive_brief_bpe_tokens", 0),
         })
+
+    n_tasks = len(results)
+    denom = max(1, n_tasks)
+    pass_at_1 = round(sum(1 for r in results if r["pass_at_1"]) / denom, 4) if n_tasks else 0.0
+    pass_at_k = round(sum(1 for r in results if r["pass_at_k"]) / denom, 4) if n_tasks else 0.0
+    pass_all_k = round(sum(1 for r in results if r["pass_all_k"]) / denom, 4) if n_tasks else 0.0
+    flaky_tasks = [r["task_id"] for r in results if r["flaky"]]
 
     return {
         "mode": "external_dataset_evaluation",
         "evaluation_kind": "external_dataset_jsonl",
         "dataset_path": str(path),
-        "tasks_total": len(results),
+        "trials_per_task": trials_n,
+        "tasks_total": n_tasks,
         "tasks_passed": passed_count,
-        "pass_rate_pct": round((passed_count / max(1, len(results))) * 100.0, 2),
-        "all_invariants_passed": bool(results) and passed_count == len(results),
+        "pass_at_1": pass_at_1,
+        "pass_at_k": pass_at_k,
+        "pass_all_k": pass_all_k,
+        "flaky_tasks": flaky_tasks,
+        "pass_rate_pct": round((passed_count / denom) * 100.0, 2) if n_tasks else 0.0,
+        "all_invariants_passed": bool(results) and passed_count == n_tasks,
         "total_duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "task_results": results,
     }
@@ -477,8 +517,9 @@ def run_external_jsonl_dataset(jsonl_path: Path) -> Dict[str, Any]:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="El Aleph Real-World Stress & External JSONL Benchmark")
     parser.add_argument("--dataset", help="Ruta a archivo JSONL externo (task_id, category, prompt, setup_files, test_command)")
+    parser.add_argument("--trials", type=int, default=1, help="Número de intentos independientes por tarea para calcular Pass@1/Pass@k/Pass^k")
     args = parser.parse_args(argv)
-    rep = run_real_world_hostile_benchmark(dataset_path=args.dataset)
+    rep = run_real_world_hostile_benchmark(dataset_path=args.dataset, trials=args.trials)
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0 if rep.get("all_invariants_passed") else 1
 

@@ -6,12 +6,14 @@ Calcula el Índice de Fricción Epistémica I_FE y verifica que las pruebas haya
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -317,17 +319,127 @@ def _run_bounded_auto_gepa(
     }
 
 
+def _extract_changed_files_from_diff(git_diff: str) -> List[str]:
+    files: List[str] = []
+    for line in git_diff.splitlines():
+        if line.startswith("+++ "):
+            raw_f = line[4:].strip()
+            if raw_f.startswith("b/"):
+                raw_f = raw_f[2:]
+            if raw_f and raw_f != "/dev/null" and raw_f not in files:
+                files.append(raw_f)
+    return files
+
+
 def evaluate_stop_gate(payload: Dict[str, Any]) -> Dict[str, Any]:
     safe_payload = payload if isinstance(payload, dict) else {}
     repo_root = Path(__file__).resolve().parents[2]
+    if str(repo_root) not in sys.path:
+        sys.path.insert(0, str(repo_root))
+
     z3_gate = _run_incremental_z3_gate(safe_payload, repo_root)
     ui_gate = _run_incremental_ui_gate(safe_payload, repo_root)
 
     verified = bool(safe_payload.get("verified", True))
+    allowed = verified
+    reasons: List[str] = []
+    blocking_issues: List[str] = []
+
     if z3_gate.get("ran") and not z3_gate.get("safe_to_commit"):
         verified = False
+        allowed = False
+        z3_defects = [str(d) for d in z3_gate.get("blocking_defects", [])]
+        reasons.extend(z3_defects)
+        blocking_issues.extend(z3_defects)
     if ui_gate.get("ran") and not ui_gate.get("safe_to_commit"):
         verified = False
+        allowed = False
+        ui_defects = [str(d) for d in ui_gate.get("blocking_violations", [])]
+        reasons.extend(ui_defects)
+        blocking_issues.extend(ui_defects)
+
+    raw_changed = safe_payload.get("changed_files")
+    if isinstance(raw_changed, dict):
+        changed_file_list: List[str] = [str(k) for k in raw_changed.keys()]
+    elif isinstance(raw_changed, (list, tuple)):
+        changed_file_list = [str(x) for x in raw_changed]
+    else:
+        changed_file_list = []
+
+    diff_text = str(safe_payload.get("git_diff") or "")
+    if not diff_text.strip() and safe_payload.get("run_cold_review") is True:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_root), "diff", "HEAD"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+                shell=False,
+            )
+            if proc.returncode == 0:
+                diff_text = proc.stdout or ""
+        except Exception as exc:
+            _LOG.debug("StopGate git diff HEAD skipped: %s", exc)
+
+    if diff_text.strip() and not changed_file_list:
+        changed_file_list = _extract_changed_files_from_diff(diff_text)
+
+    cold_review_decision: Optional[str] = None
+    cold_review_blocking_findings: List[str] = []
+    cold_review_proof_hash: Optional[str] = None
+    if diff_text.strip():
+        try:
+            from aleph_core.state.event_log import ColdContextAdversarialReviewer, ReviewPacket
+
+            packet = ReviewPacket(
+                spec_text=str(safe_payload.get("spec_text") or safe_payload.get("task_summary") or "Turn delivery"),
+                git_diff=diff_text,
+                proof_of_work_logs={
+                    "tests_exit_code": int(safe_payload.get("tests_exit_code", 0 if safe_payload.get("verified", True) else 1)),
+                    "tests_run": int(safe_payload.get("tests_run", 1 if safe_payload.get("verified", True) else 0)),
+                    "git_gate_safe": bool(z3_gate.get("safe_to_commit", True)),
+                },
+                changed_files=changed_file_list,
+            )
+            cold_res = ColdContextAdversarialReviewer().review(packet)
+            cold_review_decision = str(cold_res.get("decision", "APPROVE"))
+            cold_review_blocking_findings = [str(x) for x in cold_res.get("blocking_findings", [])]
+            cold_review_proof_hash = str(cold_res.get("proof_hash") or "") or None
+            if cold_review_decision != "APPROVE":
+                allowed = False
+                verified = False
+                reasons.extend(cold_review_blocking_findings)
+                blocking_issues.extend(cold_review_blocking_findings)
+        except Exception as exc:
+            _LOG.debug("ColdContextAdversarialReviewer skipped cleanly: %s", exc)
+
+    polyglot_diagnostics: Optional[Dict[str, Any]] = None
+    ts_files = [f for f in changed_file_list if f.lower().endswith((".ts", ".tsx"))]
+    if ts_files and os.environ.get("ALEPH_DISABLE_POLYGLOT_DIAG", "").strip() != "1":
+        has_tsconfig = (repo_root / "tsconfig.json").is_file()
+        if not has_tsconfig:
+            for tf in ts_files:
+                cand_parent = (repo_root / tf).parent
+                if (cand_parent / "tsconfig.json").is_file():
+                    has_tsconfig = True
+                    break
+        if has_tsconfig:
+            try:
+                from aleph_core.router.polyglot_lsp import run_polyglot_diagnostics
+
+                polyglot_diagnostics = run_polyglot_diagnostics(ts_files, str(repo_root), timeout_sec=10.0)
+                if not polyglot_diagnostics.get("passed", True):
+                    allowed = False
+                    verified = False
+                    for diag in polyglot_diagnostics.get("diagnostics", []):
+                        if diag.get("severity") == "error":
+                            msg = f"POLYGLOT_DIAG [{diag.get('code')}]: {diag.get('file_rel')}:{diag.get('line')} {diag.get('message')}"
+                            reasons.append(msg)
+                            blocking_issues.append(msg)
+            except Exception as exc:
+                _LOG.debug("Incremental polyglot diagnostics skipped: %s", exc)
 
     retries = int(safe_payload.get("retries_count", 0))
     failures = int(safe_payload.get("failed_assertions", 0))
@@ -343,7 +455,8 @@ def evaluate_stop_gate(payload: Dict[str, Any]) -> Dict[str, Any]:
     disable_env = os.environ.get("ALEPH_DISABLE_STOP_PERSIST", "").strip() in ("1", "true", "TRUE")
     explicit_flag = safe_payload.get("persist_session_lesson")
     should_persist = (
-        pareto_ok
+        allowed
+        and pareto_ok
         and verified
         and not disable_env
         and (
@@ -352,15 +465,14 @@ def evaluate_stop_gate(payload: Dict[str, Any]) -> Dict[str, Any]:
         )
     )
     should_check_gepa = (
-        pareto_ok
+        allowed
+        and pareto_ok
         and verified
         and (should_persist or bool(safe_payload.get("trigger_auto_gepa")) or bool(safe_payload.get("db_path")))
     )
 
     store = None
     if should_persist or should_check_gepa:
-        if str(repo_root) not in sys.path:
-            sys.path.insert(0, str(repo_root))
         try:
             from aleph_core.state.store import StateStore
             from aleph_core.memory.bicameral import BicameralMemory
@@ -395,12 +507,99 @@ def evaluate_stop_gate(payload: Dict[str, Any]) -> Dict[str, Any]:
             persisted_to_memory = False
             store = None
 
-    auto_gepa = _run_bounded_auto_gepa(safe_payload, store, pareto_ok, verified)
+    instinct_recorded: Optional[Dict[str, Any]] = None
+    instincts_promoted: List[Dict[str, Any]] = []
+    failed_instinct_id = str(safe_payload.get("failed_instinct_id") or "").strip()
+    if (
+        (allowed and verified and has_real_friction and pareto_ok and not disable_env and explicit_flag is not False)
+        or (failed_instinct_id and not disable_env)
+    ):
+        try:
+            from aleph_core.config import get_runtime_dir
+            from aleph_core.evolution.meta_harness_h2 import GraduatedInstinctRegistry
 
+            instincts_db = str(
+                safe_payload.get("instincts_db_path")
+                or os.path.join(get_runtime_dir(str(repo_root)), "instincts.db")
+            )
+            registry = GraduatedInstinctRegistry(db_path=instincts_db)
+            if failed_instinct_id:
+                try:
+                    registry.penalize_instinct(failed_instinct_id)
+                except KeyError as exc:
+                    _LOG.debug("failed_instinct_id not found: %s", exc)
+            if allowed and verified and has_real_friction and pareto_ok and explicit_flag is not False:
+                rule_text = str(
+                    safe_payload.get("rule_text")
+                    or safe_payload.get("then_action")
+                    or "Validar precondiciones y contrato AST antes de ejecutar"
+                )
+                raw_sig = str(safe_payload.get("error_signature") or safe_payload.get("lesson_key") or "").strip()
+                pattern_sig = (
+                    raw_sig
+                    if raw_sig
+                    else "sig-" + hashlib.sha256(rule_text.strip().lower().encode("utf-8")).hexdigest()[:16]
+                )
+                domain = str(safe_payload.get("domain") or safe_payload.get("category") or "general")
+                instinct_recorded = registry.record_observation(
+                    pattern_sig=pattern_sig,
+                    domain=domain,
+                    rule_text=rule_text,
+                )
+                instincts_promoted = registry.promote_ready_instincts(threshold=0.80)
+        except Exception as exc:
+            _LOG.debug("GraduatedInstinctRegistry update skipped cleanly: %s", exc)
+
+    auto_gepa = _run_bounded_auto_gepa(safe_payload, store, pareto_ok, verified and allowed)
+
+    event_log_emitted = False
+    event_log_head_sha256: Optional[str] = None
+    session_id = str(safe_payload.get("session_id") or "").strip()
+    if session_id and os.environ.get("ALEPH_DISABLE_EVENT_LOG", "").strip() != "1":
+        try:
+            from aleph_core.config import get_runtime_dir
+            from aleph_core.state.event_log import ExternalEventLog
+
+            logs_root = str(
+                safe_payload.get("event_logs_dir")
+                or os.path.join(get_runtime_dir(str(repo_root)), "event_logs")
+            )
+            elog = ExternalEventLog(logs_root=logs_root)
+            proof_evt = elog.emit_event(
+                session_id,
+                "VERIFY_PROOF",
+                {
+                    "passed": bool(allowed and verified),
+                    "proof_hash": cold_review_proof_hash or str(gate.get("candidate_rule_id") or ""),
+                    "git_gate_safe": bool(z3_gate.get("safe_to_commit", True)),
+                    "cold_review_decision": cold_review_decision or "NOT_RUN",
+                    "reward": 1.0 if (allowed and verified) else 0.0,
+                    "summary": str(safe_payload.get("task_summary") or safe_payload.get("spec_text") or "stop_gate check"),
+                },
+            )
+            event_log_emitted = True
+            event_log_head_sha256 = proof_evt["event_sha256"]
+            if safe_payload.get("close_session") is True:
+                end_evt = elog.emit_event(
+                    session_id,
+                    "SESSION_END",
+                    {
+                        "status": "COMPLETED" if (allowed and verified) else "BLOCKED",
+                        "summary": str(safe_payload.get("task_summary") or "stop_gate close"),
+                    },
+                )
+                event_log_head_sha256 = end_evt["event_sha256"]
+        except Exception as exc:
+            _LOG.debug("ExternalEventLog in StopGate skipped cleanly: %s", exc)
+
+    final_ok = bool(allowed and verified)
     return {
-        "distill_ready": verified,
+        "allowed": final_ok,
+        "reasons": reasons,
+        "blocking_issues": blocking_issues,
+        "distill_ready": final_ok,
         "epistemic_friction_index": i_fe,
-        "should_distill_rule": verified and i_fe >= 0.85 and pareto_ok,
+        "should_distill_rule": final_ok and i_fe >= 0.85 and pareto_ok,
         "pareto_gate_approved": pareto_ok,
         "candidate_rule_id": gate.get("candidate_rule_id"),
         "persisted_to_memory": persisted_to_memory,
@@ -408,8 +607,16 @@ def evaluate_stop_gate(payload: Dict[str, Any]) -> Dict[str, Any]:
         "promoted_rule_ids": promoted_rule_ids,
         "incremental_z3_gate": z3_gate,
         "incremental_ui_gate": ui_gate,
+        "cold_review_decision": cold_review_decision,
+        "cold_review_blocking_findings": cold_review_blocking_findings,
+        "cold_review_proof_hash": cold_review_proof_hash,
+        "instinct_recorded": instinct_recorded,
+        "instincts_promoted": instincts_promoted,
+        "event_log_emitted": event_log_emitted,
+        "event_log_head_sha256": event_log_head_sha256,
+        "polyglot_diagnostics": polyglot_diagnostics,
         **auto_gepa,
-        "exit_code": 0 if verified else 1,
+        "exit_code": 0 if final_ok else 1,
         "hook": "Stop",
     }
 

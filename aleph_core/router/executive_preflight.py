@@ -302,6 +302,68 @@ def _select_jit_tools(
     return selected[:4], bm25_hint
 
 
+def _recall_promoted_instincts(
+    prompt_tokens: List[str],
+    root_path: Path,
+    limit: int = 2,
+) -> List[Dict[str, Any]]:
+    """Consulta en modo strictly read-only instintos promovidos (>=0.80) sin crear archivos en disco."""
+    import sqlite3
+    from aleph_core.config import get_runtime_dir
+
+    env_db = os.environ.get("ALEPH_INSTINCTS_DB", "").strip()
+    instincts_db = env_db if env_db else os.path.join(get_runtime_dir(str(root_path)), "instincts.db")
+    if not os.path.isfile(instincts_db):
+        return []
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        uri = Path(instincts_db).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT instinct_id, pattern_sig, domain, rule_text, confidence, confirmations
+            FROM instincts
+            WHERE status = 'promoted' AND confidence >= 0.80
+            """
+        ).fetchall()
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if not rows:
+        return []
+
+    p_toks = set(prompt_tokens)
+    scored: List[Tuple[float, float, Dict[str, Any]]] = []
+    for r in rows:
+        blob = f"{r['domain']} {r['pattern_sig']} {r['rule_text']}".lower().replace("_", " ").replace("-", " ")
+        r_toks = set(_tokenize(blob))
+        overlap = float(len(p_toks & r_toks)) if p_toks else 0.0
+        conf = float(r["confidence"])
+        scored.append((
+            overlap,
+            conf,
+            {
+                "instinct_id": str(r["instinct_id"]),
+                "pattern_sig": str(r["pattern_sig"]),
+                "domain": str(r["domain"]),
+                "rule_text": str(r["rule_text"]),
+                "confidence": conf,
+                "confirmations": int(r["confirmations"]),
+                "overlap": int(overlap),
+            },
+        ))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]["instinct_id"]))
+    return [item[2] for item in scored[: max(1, int(limit))]]
+
+
 class ExecutivePreflight:
     """Controlador Ejecutivo Pre-Flight con Matriz Pareto 6 Ejes, Autoconciencia JIT y Auto-Recall Bitácora."""
 
@@ -397,11 +459,12 @@ class ExecutivePreflight:
         tools_selected, bm25_hint = _select_jit_tools(prompt_lower, files, is_design_turn=is_design_turn)
         recalled_rules = _recall_top_rules(prompt_lower, root_path, limit=3)
         prompt_tokens = _tokenize(prompt_lower)
+        promoted_instincts_recalled = _recall_promoted_instincts(prompt_tokens, root_path, limit=2)
         context_glossary_hits, out_of_scope_constraints = _scan_context_and_oos(root_path, prompt_tokens)
         spec_workflow_mode = _classify_spec_workflow(prompt_lower, files)
 
         rule_tags = "; ".join(
-            f"{r.get('rule_id')}: {_clean_word_truncate(str(r.get('directive', '')), 56)}" for r in recalled_rules
+            f"{r.get('rule_id')}: {_clean_word_truncate(str(r.get('directive', '')), 48)}" for r in recalled_rules
         )
         tools_csv = ", ".join(tools_selected)
         discover_note = f" | BM25:{bm25_hint}" if bm25_hint else ""
@@ -411,6 +474,10 @@ class ExecutivePreflight:
             f"[JIT-TOOLS] {tools_csv}{discover_note}",
             f"[BITACORA-TOP3] {rule_tags}",
         ]
+        if promoted_instincts_recalled:
+            top_inst = promoted_instincts_recalled[0]
+            inst_snip = _clean_word_truncate(str(top_inst.get("rule_text", "")), 64)
+            brief_lines.append(f"[INSTINCT] {top_inst.get('domain', 'general')}: {inst_snip}")
         if spec_workflow_mode == "ADAPTIVE_SPEC_GRILL_TDD":
             brief_lines.append("[WORKFLOW] grill-me -> spec -> tdd -> bead")
         if context_glossary_hits and spec_workflow_mode == "ADAPTIVE_SPEC_GRILL_TDD":
@@ -452,6 +519,7 @@ class ExecutivePreflight:
             "pareto_matrix_6d": pareto_matrix_6d,
             "proactive_tools_selected": tools_selected,
             "bitacora_rules_recalled": recalled_rules,
+            "promoted_instincts_recalled": promoted_instincts_recalled,
             "execution_strategy": execution_strategy,
             "spec_workflow_mode": spec_workflow_mode,
             "context_glossary_hits": context_glossary_hits,
