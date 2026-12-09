@@ -100,6 +100,63 @@ def _tokenize(text: str) -> set:
     return set(re.findall(r"[a-z0-9_]{3,}", text.lower()))
 
 
+_COMPLEX_WORKFLOW_RE = re.compile(
+    r"(?:\b(?:multi-?tenant|facturaci[oó]n|billing|arquitectura|architecture|migraci[oó]n|migration|"
+    r"distribuid[oa]|distributed|sistema\s+completo|full\s+system|refactor\s+transversal|"
+    r"end-to-end|esquema|schema|grill-me|beads?|sincronizaci[oó]n)\b)",
+    re.IGNORECASE,
+)
+_SIMPLE_FIX_RE = re.compile(
+    r"(?:\b(?:typo|errata|mensaje\s+de\s+error|pregunta|question|renombr|comentario|docstring|lint\s+fix)\b)",
+    re.IGNORECASE,
+)
+
+
+def _scan_context_and_oos(root_path: Path, prompt_tokens: set) -> Tuple[List[str], List[str]]:
+    ctx_hits: List[str] = []
+    oos_hits: List[str] = []
+
+    def _match_bullets(file_path: Path, max_hits: int = 3) -> List[str]:
+        if not file_path.is_file():
+            return []
+        scored: List[Tuple[int, str]] = []
+        try:
+            for line in file_path.read_text(encoding="utf-8").splitlines():
+                st = line.strip()
+                if not st or st.startswith("#"):
+                    continue
+                ltoks = _tokenize(st)
+                overlap = len(prompt_tokens & ltoks)
+                if overlap > 0:
+                    scored.append((overlap, st.lstrip("- ").strip()[:110]))
+        except OSError as exc:
+            _LOG.debug("Context/OOS scan skipped for %s: %s", file_path, exc)
+            return []
+        scored.sort(key=lambda x: (-x[0], x[1]))
+        return [txt for _, txt in scored[:max_hits]]
+
+    ctx_hits = _match_bullets(root_path / "CONTEXT.md", max_hits=3)
+    oos_dir = root_path / ".out-of-scope"
+    if oos_dir.is_dir():
+        for md_file in sorted(oos_dir.glob("*.md"))[:3]:
+            oos_hits.extend(_match_bullets(md_file, max_hits=2))
+            if len(oos_hits) >= 3:
+                break
+    return ctx_hits[:3], oos_hits[:3]
+
+
+def _classify_spec_workflow(prompt_lower: str, files: List[str]) -> str:
+    complex_matches = _COMPLEX_WORKFLOW_RE.findall(prompt_lower)
+    is_simple = bool(_SIMPLE_FIX_RE.search(prompt_lower)) and len(files) <= 1 and len(complex_matches) == 0
+    if is_simple:
+        return "DIRECT_EXECUTION"
+    if len(files) > 1 or len(set(m.lower() for m in complex_matches)) >= 2:
+        return "ADAPTIVE_SPEC_GRILL_TDD"
+    if any(k in prompt_lower for k in ("multi-tenant", "sistema completo", "refactor transversal", "arquitectura nueva")):
+        return "ADAPTIVE_SPEC_GRILL_TDD"
+    return "DIRECT_EXECUTION"
+
+
 def _load_candidate_rules(root_path: Path, prompt_lower: str = "", limit: int = 3) -> List[Dict[str, str]]:
     from aleph_core.config import get_runtime_dir
 
@@ -339,6 +396,9 @@ class ExecutivePreflight:
         is_design_turn, design_mode, design_stack_hint = _classify_design_turn(safe_prompt, files)
         tools_selected, bm25_hint = _select_jit_tools(prompt_lower, files, is_design_turn=is_design_turn)
         recalled_rules = _recall_top_rules(prompt_lower, root_path, limit=3)
+        prompt_tokens = _tokenize(prompt_lower)
+        context_glossary_hits, out_of_scope_constraints = _scan_context_and_oos(root_path, prompt_tokens)
+        spec_workflow_mode = _classify_spec_workflow(prompt_lower, files)
 
         rule_tags = "; ".join(
             f"{r.get('rule_id')}: {_clean_word_truncate(str(r.get('directive', '')), 56)}" for r in recalled_rules
@@ -351,6 +411,11 @@ class ExecutivePreflight:
             f"[JIT-TOOLS] {tools_csv}{discover_note}",
             f"[BITACORA-TOP3] {rule_tags}",
         ]
+        if spec_workflow_mode == "ADAPTIVE_SPEC_GRILL_TDD":
+            brief_lines.append("[WORKFLOW] grill-me -> spec -> tdd -> bead")
+        if context_glossary_hits and spec_workflow_mode == "ADAPTIVE_SPEC_GRILL_TDD":
+            ctx_note = _clean_word_truncate(context_glossary_hits[0], 64)
+            brief_lines.append(f"[CTX] {ctx_note}")
         if is_design_turn and design_mode:
             if design_mode == "AVANT_GARDE_SOTY":
                 skills_tag = "design-taste-frontend+impeccable+awwwards-animations+r3f-skills+threejs-shaders+review-animations"
@@ -374,6 +439,9 @@ class ExecutivePreflight:
             if len(lines_cur[-1]) > 48:
                 lines_cur[-1] = _clean_word_truncate(lines_cur[-1], int(len(lines_cur[-1]) * 0.8))
                 executive_brief = "\n".join(lines_cur)
+            elif len(lines_cur) > 4:
+                lines_cur.pop()
+                executive_brief = "\n".join(lines_cur)
             else:
                 break
 
@@ -385,6 +453,9 @@ class ExecutivePreflight:
             "proactive_tools_selected": tools_selected,
             "bitacora_rules_recalled": recalled_rules,
             "execution_strategy": execution_strategy,
+            "spec_workflow_mode": spec_workflow_mode,
+            "context_glossary_hits": context_glossary_hits,
+            "out_of_scope_constraints": out_of_scope_constraints,
             "is_design_turn": is_design_turn,
             "design_mode": design_mode,
             "design_stack_hint": design_stack_hint,

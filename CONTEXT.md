@@ -1,0 +1,11 @@
+# CONTEXT.md
+- sovereign: 12 MCP tools
+- remote_sovereign: 8 OAuth 2.1 Render Auth0 tools
+- GitSovereignGate: Z3 AST PostgreSQL RLS taint
+- Bitacora FTS5: SQLite WAL BM25 arquitectura seguridad
+- PCCHE: SHA256 causal envelope
+- CompiledLLMWiki: Obsidian raw SHA256 Canvas defuddle
+- AutoResearchRatchet: worktree SHA256 MAP-Elites
+- Bead SovereignTaskGraph: DAG JSONL lease PoW handoff
+- Visual APEX: Blender FFmpeg agent-browser e1
+- ExecutivePreflight: Pareto 6D router

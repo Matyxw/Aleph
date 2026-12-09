@@ -16,7 +16,7 @@ import os
 import sys
 from dataclasses import asdict
 import unittest
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from pathlib import Path
 
 from aleph_core.engine import AlephEngine, AlephUniversalMCPServer
@@ -1044,6 +1044,230 @@ def cmd_mcp_prod_serve() -> int:
     return run_remote_mcp_server(host=host, port=port)
 
 
+def cmd_wiki(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para CompiledLLMWiki estilo Obsidian + defuddle + JSON Canvas 1.0."""
+    import argparse
+    from aleph_core.memory.llm_wiki import CompiledLLMWiki
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph wiki")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    pi = sub.add_parser("init")
+    pi.add_argument("vault_dir")
+
+    ping = sub.add_parser("ingest")
+    ping.add_argument("vault_dir")
+    ping.add_argument("--source", required=True)
+    ping.add_argument("--title", required=True)
+    ping.add_argument("--summary", required=True)
+    ping.add_argument("--kind", default="concepts")
+    ping.add_argument("--contradicts", default="")
+    ping.add_argument("--supersedes", default=None)
+
+    pl = sub.add_parser("lint")
+    pl.add_argument("vault_dir")
+
+    pq = sub.add_parser("query")
+    pq.add_argument("vault_dir")
+    pq.add_argument("query")
+    pq.add_argument("--limit", type=int, default=5)
+
+    pc = sub.add_parser("canvas")
+    pc.add_argument("vault_dir")
+    pc.add_argument("--out", required=True)
+
+    pe = sub.add_parser("extract-web")
+    pe.add_argument("html_or_url")
+
+    ns = p.parse_args(raw_args)
+    if ns.subcmd == "init":
+        out = CompiledLLMWiki(ns.vault_dir).init_vault(ns.vault_dir)
+    elif ns.subcmd == "ingest":
+        contra = [x.strip() for x in ns.contradicts.split(",") if x.strip()]
+        out = CompiledLLMWiki(ns.vault_dir).ingest_source(
+            source_path=ns.source,
+            title=ns.title,
+            summary=ns.summary,
+            kind=ns.kind,
+            contradicts=contra or None,
+            supersedes=ns.supersedes,
+        )
+    elif ns.subcmd == "lint":
+        out = CompiledLLMWiki(ns.vault_dir).lint_vault()
+    elif ns.subcmd == "query":
+        out = {"results": CompiledLLMWiki(ns.vault_dir).query_wiki(ns.query, limit=ns.limit)}
+    elif ns.subcmd == "canvas":
+        out = CompiledLLMWiki(ns.vault_dir).export_architecture_canvas(ns.out)
+    else:
+        out = CompiledLLMWiki(str(Path.cwd())).extract_clean_markdown(ns.html_or_url)
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_bead(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para SovereignTaskGraph (.aleph/beads.jsonl)."""
+    import argparse
+    from aleph_core.autonomous.task_graph import SovereignTaskGraph
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    default_file = str(Path(__file__).resolve().parent / ".aleph" / "beads.jsonl")
+
+    # Permitir --file tanto antes como después del subcomando sin sobrescritura de defaults
+    file_override: Optional[str] = None
+    cleaned_args: List[str] = []
+    idx = 0
+    while idx < len(raw_args):
+        tok = raw_args[idx]
+        if tok == "--file" and idx + 1 < len(raw_args):
+            file_override = raw_args[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--file="):
+            file_override = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        cleaned_args.append(tok)
+        idx += 1
+
+    p = argparse.ArgumentParser(prog="aleph bead")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    pc = sub.add_parser("create")
+    pc.add_argument("title")
+    pc.add_argument("--kind", default="task")
+    pc.add_argument("--priority", type=int, default=2)
+    pc.add_argument("--depends-on", default="")
+    pc.add_argument("--spec-ref", default=None)
+
+    pdep = sub.add_parser("dep")
+    pdep.add_argument("bead_id")
+    pdep.add_argument("depends_on_id")
+
+    sub.add_parser("ready")
+
+    pclm = sub.add_parser("claim")
+    pclm.add_argument("bead_id")
+    pclm.add_argument("--worker", required=True)
+    pclm.add_argument("--lease-sec", type=int, default=600)
+
+    prel = sub.add_parser("release")
+    prel.add_argument("bead_id")
+    prel.add_argument("--worker", required=True)
+    prel.add_argument("--reason", default="")
+
+    pcls = sub.add_parser("close")
+    pcls.add_argument("bead_id")
+    pcls.add_argument("--evidence", required=True)
+    pcls.add_argument("--summary", required=True)
+    pcls.add_argument("--exit-code", type=int, default=0)
+
+    ph = sub.add_parser("handoff")
+    ph.add_argument("bead_id")
+
+    pcmp = sub.add_parser("compact")
+    pcmp.add_argument("--keep-recent", type=int, default=20)
+
+    sub.add_parser("graph")
+
+    ns = p.parse_args(cleaned_args)
+    gpath = file_override or default_file
+    graph = SovereignTaskGraph(gpath)
+    if ns.subcmd == "create":
+        deps = [d.strip() for d in ns.depends_on.split(",") if d.strip()]
+        out = graph.create_bead(ns.title, kind=ns.kind, depends_on=deps, spec_ref=ns.spec_ref, priority=ns.priority)
+    elif ns.subcmd == "dep":
+        out = graph.add_dependency(ns.bead_id, ns.depends_on_id)
+    elif ns.subcmd == "ready":
+        out = {"ready": graph.ready_beads()}
+    elif ns.subcmd == "claim":
+        out = graph.claim_bead(ns.bead_id, ns.worker, lease_sec=ns.lease_sec)
+    elif ns.subcmd == "release":
+        out = graph.release_bead(ns.bead_id, ns.worker, reason=ns.reason)
+    elif ns.subcmd == "close":
+        out = graph.close_bead(ns.bead_id, ns.evidence, ns.summary, test_exit_code=ns.exit_code)
+    elif ns.subcmd == "handoff":
+        out = graph.generate_session_handoff(ns.bead_id, repo_root=str(Path(__file__).resolve().parent))
+    elif ns.subcmd == "compact":
+        out = graph.compact_closed(keep_recent=ns.keep_recent)
+    else:
+        beads = graph.list_beads()
+        out = {"jsonl_path": str(graph.jsonl_path), "total": len(beads), "beads": beads}
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_autoresearch(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para AutoResearchRatchet (status y demo determinista 5 iteraciones)."""
+    import shutil
+    import subprocess
+    import tempfile
+    from dataclasses import asdict
+    from aleph_core.evolution.autoresearch_ratchet import AutoResearchRatchet, Proposal, RatchetSpec
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    action = raw_args[0] if raw_args else "status"
+    if action == "status":
+        git_bin = shutil.which("git")
+        git_ver = subprocess.check_output([git_bin, "--version"], text=True).strip() if git_bin else "missing"
+        print(json.dumps({"status": "AUTORESEARCH_READY", "git_binary": git_bin, "git_version": git_ver, "python_executable": sys.executable}, indent=2))
+        return 0
+    if action == "demo":
+        with tempfile.TemporaryDirectory(prefix="aleph_ratchet_demo_") as tmpd:
+            repo = Path(tmpd) / "repo"
+            repo.mkdir(parents=True, exist_ok=True)
+            (repo / "target_algo.py").write_text("def compute(n: int) -> int:\n    cost = 100\n    return n + cost - cost\n", encoding="utf-8")
+            (repo / "eval_bench.py").write_text(
+                "import json, re\n"
+                "from pathlib import Path\n"
+                "import target_algo\n"
+                "src = Path('target_algo.py').read_text(encoding='utf-8')\n"
+                "m = re.search(r'cost\\s*=\\s*(\\d+(?:\\.\\d+)?)', src)\n"
+                "cost = float(m.group(1)) if m else 999.0\n"
+                "ok = all(target_algo.compute(k) == k for k in range(5))\n"
+                "print(json.dumps({'metric': cost, 'passed': ok}))\n",
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True)
+            subprocess.run(["git", "-c", "user.name=Demo", "-c", "user.email=demo@aleph.local", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+            schedule = [
+                ("reduce cost 100->72", "micro_tune", "def compute(n: int) -> int:\n    cost = 72\n    return n + cost - cost\n"),
+                ("regression 72->85", "micro_tune", "def compute(n: int) -> int:\n    cost = 85\n    return n + cost - cost\n"),
+                ("duplicate 85", "micro_tune", "def compute(n: int) -> int:\n    cost = 85\n    return n + cost - cost\n"),
+                ("stall 90", "micro_tune", "def compute(n: int) -> int:\n    cost = 90\n    return n + cost - cost\n"),
+                ("escape jump algorithmic 72->15", "algorithmic_shift", "def compute(n: int) -> int:\n    cost = 15\n    return n\n"),
+            ]
+
+            def _proposer(ctx):
+                idx = ctx.iteration - 1
+                if idx >= len(schedule):
+                    return None
+                hyp, fam, code = schedule[idx]
+                return Proposal(hypothesis=hyp, strategy_family=fam, new_content=code)
+
+            tsv_out = Path(tmpd) / "demo_results.tsv"
+            spec = RatchetSpec(
+                repo_root=str(repo),
+                target_file="target_algo.py",
+                evaluator_path="eval_bench.py",
+                evaluator_cmd=[sys.executable, "-B", "eval_bench.py"],
+                program_md="Minimize cost metric while keeping compute(k) == k.",
+                direction="minimize",
+                max_iterations=5,
+                stagnation_escape_k=3,
+                results_tsv_path=str(tsv_out),
+            )
+            report = AutoResearchRatchet(spec).run(_proposer)
+            out = asdict(report)
+            out["results_tsv_lines"] = tsv_out.read_text(encoding="utf-8").splitlines()
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+            return 0
+    print(f"[ERROR] Unknown autoresearch action '{action}'; expected status|demo", file=sys.stderr)
+    return 2
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "benchmark"
     if cmd == "seal-sync":
@@ -1144,13 +1368,19 @@ if __name__ == "__main__":
         sys.exit(cmd_visual_evolve())
     elif cmd == "mcp-prod-serve":
         sys.exit(cmd_mcp_prod_serve())
+    elif cmd == "wiki":
+        sys.exit(cmd_wiki())
+    elif cmd == "bead":
+        sys.exit(cmd_bead())
+    elif cmd == "autoresearch":
+        sys.exit(cmd_autoresearch())
     else:
         active_cmds = (
             "seal-sync, bitacora-status, bitacora-search, bitacora-enforce, bitacora-learn, "
             "bitacora-export, omega-self-improve, antigravity-always-on, test, benchmark, verify, "
             "evolve, mcp-serve, mcp-prod-serve, mcp-http, mcp-config, mcp-client, git-gate, "
             "cleanliness, ab-eval, visual-audit, studio-status, fetch-hdri, encode-scroll, "
-            "extract-dna, visual-evolve, ide-hook"
+            "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch"
         )
         print(f"[ERROR] Unknown subcommand '{cmd}'. Active commands: {active_cmds}", file=sys.stderr)
         sys.exit(2)
