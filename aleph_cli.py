@@ -1268,6 +1268,248 @@ def cmd_autoresearch(argv: Optional[List[str]] = None) -> int:
     return 2
 
 
+def cmd_harness2(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para Google Harness + Stanford Meta-Harness + Pass^3 + Layer 0."""
+    import argparse
+    import tempfile
+    from aleph_core.config import get_runtime_dir
+    from aleph_core.evolution.meta_harness_h2 import (
+        Harness2RecursiveEngine,
+        HarnessCandidate,
+        MetaHarnessTraceStore,
+        ReplayCase,
+        SurfaceEdit,
+    )
+    from aleph_core.security.immutable_boundary import compute_boundary_manifest
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph harness2")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+    sub.add_parser("status")
+    sub.add_parser("demo")
+    pt = sub.add_parser("traces")
+    pt.add_argument("--run-id", default=None)
+    pt.add_argument("--grep", default=None)
+    pr = sub.add_parser("rollback")
+    pr.add_argument("snapshot_id")
+
+    ns = p.parse_args(raw_args)
+    repo_root = str(Path(__file__).resolve().parent)
+
+    if ns.subcmd == "status":
+        rt = Path(get_runtime_dir(repo_root))
+        manifest = compute_boundary_manifest(repo_root)
+        store_dir = rt / "meta_harness_store"
+        snaps_dir = rt / "harness2_snapshots"
+        lib_file = rt / "improvement_library.json"
+        runs = sorted(d.name for d in store_dir.iterdir() if d.is_dir()) if store_dir.is_dir() else []
+        snaps = sorted(f.stem for f in snaps_dir.glob("*.json")) if snaps_dir.is_dir() else []
+        lib_entries = json.loads(lib_file.read_text(encoding="utf-8")) if lib_file.is_file() else []
+        print(json.dumps({
+            "status": "HARNESS2_READY",
+            "layer0_root_sha256": manifest["root_sha256"],
+            "runs": runs,
+            "snapshots": snaps,
+            "improvement_library_count": len(lib_entries),
+        }, indent=2))
+        return 0
+
+    if ns.subcmd == "traces":
+        store = MetaHarnessTraceStore()
+        if ns.grep:
+            hits = store.search_raw_traces(ns.grep, run_id=ns.run_id)
+            print(json.dumps({"hits": hits, "count": len(hits)}, indent=2, ensure_ascii=False))
+        else:
+            runs = sorted(d.name for d in store.store_root.iterdir() if d.is_dir())
+            print(json.dumps({"store_root": str(store.store_root), "runs": runs}, indent=2))
+        return 0
+
+    if ns.subcmd == "rollback":
+        res = Harness2RecursiveEngine().rollback_harness_snapshot(ns.snapshot_id, repo_root)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    with tempfile.TemporaryDirectory(prefix="aleph_h2_demo_") as tmpd:
+        demo_repo = Path(tmpd) / "repo"
+        (demo_repo / ".aleph" / "hooks").mkdir(parents=True, exist_ok=True)
+        (demo_repo / "aleph_core" / "security").mkdir(parents=True, exist_ok=True)
+        (demo_repo / "aleph_core" / "verification").mkdir(parents=True, exist_ok=True)
+        (demo_repo / "aleph_core" / "remote").mkdir(parents=True, exist_ok=True)
+        (demo_repo / ".aleph" / "EXECUTIVE_KERNEL.md").write_text("# EXECUTIVE\nUse baseline tool hints.\n", encoding="utf-8")
+        (demo_repo / ".aleph" / "DESIGN_KERNEL.md").write_text("# DESIGN\nUse clean tokens.\n", encoding="utf-8")
+        for rel in (
+            "aleph_core/security/immutable_boundary.py",
+            "aleph_core/security/aegis_shield.py",
+            "aleph_core/verification/z3_prover.py",
+            "aleph_core/verification/ast_smt.py",
+            "aleph_core/remote/mcp_asgi.py",
+            ".aleph/hooks/pre_tool_use.py",
+        ):
+            (demo_repo / rel).write_text(f"# protected {rel}\n", encoding="utf-8")
+
+        eng = Harness2RecursiveEngine(runtime_dir=str(Path(tmpd) / "rt"))
+        cases = [
+            ReplayCase("golden_1", True, "verify safe ratio", "PROVEN_SAFE"),
+            ReplayCase("hist_1", False, "avoid redundant error", "NO_TOOL_ERR"),
+        ]
+
+        def _proposer(_spec, _store, _lib, _icl):
+            return [
+                HarnessCandidate(
+                    cand_id="cand_demo_opt",
+                    scope="general",
+                    edits=[
+                        SurfaceEdit(
+                            surface="system_prompt",
+                            relpath=".aleph/EXECUTIVE_KERNEL.md",
+                            new_content="# EXECUTIVE\nVerify contracts and inspect traces before tool retries.\n",
+                            rationale="Reduce repeated tool retries",
+                        )
+                    ],
+                    hypothesis="Add concise trace-check directive to system_prompt",
+                )
+            ]
+
+        def _probe(c, _spec):
+            return {
+                "probe_pass_rate": 1.0,
+                "probe_tool_error_rate": 0.0,
+                "probe_tokens": 90,
+                "raw_trajectory": [{"cand": c.cand_id, "step": 1, "ok": True}],
+                "tool_errors": [],
+            }
+
+        def _replay(_cid, _rc, _trial):
+            return {"passed": True, "tool_errors": 0, "tool_calls": 2}
+
+        rep = eng.run_propose_probe_compose(
+            run_id="demo_run",
+            repo_root=str(demo_repo),
+            task_spec={"goal": "Minimize tool errors on replay", "uncertainty_score": 0.85},
+            proposer_fn=_proposer,
+            probe_fn=_probe,
+            replay_eval_fn=_replay,
+            replay_cases=cases,
+            mode="parallel",
+            baseline_pass_all_k=0.5,
+            baseline_tool_error_rate=0.4,
+            k_trials=3,
+            apply_changes=True,
+        )
+        rb = eng.rollback_harness_snapshot(rep["snapshot_id"], str(demo_repo))
+        print(json.dumps({"report": rep, "rollback": rb}, indent=2, ensure_ascii=False))
+        return 0 if rep["promoted"] and rb["rolled_back"] else 1
+
+
+def cmd_rlm(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para MIT RLM offloader."""
+    import argparse
+    from aleph_core.router.rlm_offloader import RLMContextOffloader
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph rlm")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+    po = sub.add_parser("offload")
+    po.add_argument("file_path")
+    po.add_argument("--session", default="cli")
+    pg = sub.add_parser("grep")
+    pg.add_argument("workspace_id")
+    pg.add_argument("pattern")
+    ps = sub.add_parser("slice")
+    ps.add_argument("workspace_id")
+    ps.add_argument("start_line", type=int)
+    ps.add_argument("end_line", type=int)
+    psym = sub.add_parser("symbols")
+    psym.add_argument("workspace_id")
+
+    ns = p.parse_args(raw_args)
+    off = RLMContextOffloader()
+    if ns.subcmd == "offload":
+        txt = Path(ns.file_path).read_text(encoding="utf-8")
+        out = off.create_workspace({Path(ns.file_path).name: txt}, session_id=ns.session)
+    elif ns.subcmd == "grep":
+        out = {"hits": off.grep_pattern(ns.workspace_id, ns.pattern)}
+    elif ns.subcmd == "slice":
+        out = off.slice_lines(ns.workspace_id, ns.start_line, ns.end_line)
+    else:
+        out = {"symbols": off.extract_python_symbols(ns.workspace_id)}
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_instinct(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para ECC GraduatedInstinctRegistry."""
+    import argparse
+    from aleph_core.evolution.meta_harness_h2 import GraduatedInstinctRegistry
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph instinct")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+    pl = sub.add_parser("list")
+    pl.add_argument("--status", default=None)
+    pp = sub.add_parser("promote")
+    pp.add_argument("--threshold", type=float, default=0.80)
+    pd = sub.add_parser("decay")
+    pd.add_argument("--days", type=int, default=14)
+
+    ns = p.parse_args(raw_args)
+    reg = GraduatedInstinctRegistry()
+    if ns.subcmd == "list":
+        rows = reg.list_instincts(status=ns.status)
+        out = {"count": len(rows), "instincts": rows}
+    elif ns.subcmd == "promote":
+        rows = reg.promote_ready_instincts(threshold=ns.threshold)
+        out = {"promoted_count": len(rows), "promoted": rows}
+    else:
+        rows = reg.decay_stale_instincts(stale_days=ns.days)
+        out = {"decayed_count": len(rows), "updated": rows}
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 0
+
+
+def cmd_heartbeat(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para OpenClaw run_heartbeat."""
+    import argparse
+    from aleph_core.config import get_runtime_dir
+    from aleph_core.evolution.meta_harness_h2 import run_heartbeat
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph heartbeat")
+    p.add_argument("--once", action="store_true")
+    p.add_argument("--remote-url", default=None)
+    p.add_argument("--expected-boundary-sha", default=None)
+    ns = p.parse_args(raw_args)
+
+    repo_root = str(Path(__file__).resolve().parent)
+    rt = Path(get_runtime_dir(repo_root))
+    beads_p = str(Path(repo_root) / ".aleph" / "beads.jsonl")
+    inst_p = str(rt / "instincts.db")
+    rep = run_heartbeat(
+        repo_root=repo_root,
+        remote_healthz_url=ns.remote_url,
+        expected_boundary_sha=ns.expected_boundary_sha,
+        beads_path=beads_p if Path(beads_p).is_file() else None,
+        instincts_db_path=inst_p if Path(inst_p).is_file() else None,
+    )
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0 if rep["status"] in ("SILENT_OK", "ACTION_REQUIRED") else 1
+
+
+def cmd_export_rl(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para export_rl_trajectories."""
+    import argparse
+    from aleph_core.state.event_log import ExternalEventLog
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph export-rl")
+    p.add_argument("--out", required=True)
+    p.add_argument("--all", action="store_true")
+    ns = p.parse_args(raw_args)
+    res = ExternalEventLog().export_rl_trajectories(ns.out, only_verified=(not ns.all))
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "benchmark"
     if cmd == "seal-sync":
@@ -1374,13 +1616,23 @@ if __name__ == "__main__":
         sys.exit(cmd_bead())
     elif cmd == "autoresearch":
         sys.exit(cmd_autoresearch())
+    elif cmd == "harness2":
+        sys.exit(cmd_harness2())
+    elif cmd == "rlm":
+        sys.exit(cmd_rlm())
+    elif cmd == "instinct":
+        sys.exit(cmd_instinct())
+    elif cmd == "heartbeat":
+        sys.exit(cmd_heartbeat())
+    elif cmd == "export-rl":
+        sys.exit(cmd_export_rl())
     else:
         active_cmds = (
             "seal-sync, bitacora-status, bitacora-search, bitacora-enforce, bitacora-learn, "
             "bitacora-export, omega-self-improve, antigravity-always-on, test, benchmark, verify, "
             "evolve, mcp-serve, mcp-prod-serve, mcp-http, mcp-config, mcp-client, git-gate, "
             "cleanliness, ab-eval, visual-audit, studio-status, fetch-hdri, encode-scroll, "
-            "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch"
+            "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch, harness2, rlm, instinct, heartbeat, export-rl"
         )
         print(f"[ERROR] Unknown subcommand '{cmd}'. Active commands: {active_cmds}", file=sys.stderr)
         sys.exit(2)

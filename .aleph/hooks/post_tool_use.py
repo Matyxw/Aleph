@@ -7,10 +7,14 @@ Comprime logs repetitivos preservando stack traces, líneas de error y resúmene
 from __future__ import annotations
 
 import json
+import logging
+import os
 from pathlib import Path
 import re
 import sys
 from typing import Any, Dict, List
+
+_LOG = logging.getLogger(__name__)
 
 
 CRITICAL_LOG_RE = re.compile(
@@ -81,6 +85,21 @@ def evaluate_post_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
     pcche = _build_pcche_telemetry(out)
     if pcche:
         res.update(pcche)
+
+    if len(out) > 8000 and os.environ.get("ALEPH_DISABLE_RLM_OFFLOAD") != "1":
+        repo_root = Path(__file__).resolve().parents[2]
+        if str(repo_root) not in sys.path:
+            sys.path.insert(0, str(repo_root))
+        try:
+            from aleph_core.router.rlm_offloader import RLMContextOffloader
+
+            offloader = RLMContextOffloader()
+            ws = offloader.create_workspace(out, session_id=str(payload.get("session_id") or "hook"))
+            res["rlm_offloaded"] = True
+            res["rlm_workspace_id"] = ws["workspace_id"]
+            res["rlm_handle_brief"] = ws["handle_brief"]
+        except Exception as exc:
+            _LOG.debug("RLM offload in PostToolUse skipped cleanly: %s", exc)
     return res
 
 
