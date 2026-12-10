@@ -17,6 +17,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -87,8 +88,14 @@ def windows_path_to_wsl(raw_path: str) -> str:
     return val.replace("\\", "/")
 
 
-def detect_docker_backend(timeout_sec: float = 4.0) -> Dict[str, Any]:
-    """Detecta de forma honesta Docker nativo o Docker Engine dentro de WSL 2."""
+def detect_docker_backend(
+    timeout_sec: float = 4.0,
+    auto_start_wsl_docker: bool = False,
+) -> Dict[str, Any]:
+    """Detecta de forma honesta Docker nativo o Docker Engine en WSL 2 (con auto-curación opcional)."""
+    should_auto_start = bool(auto_start_wsl_docker) or (
+        os.environ.get("ALEPH_AUTO_START_WSL_DOCKER", "").strip() == "1"
+    )
     docker_bin = shutil.which("docker")
     if docker_bin:
         try:
@@ -108,6 +115,7 @@ def detect_docker_backend(timeout_sec: float = 4.0) -> Dict[str, Any]:
                     "server_version": proc.stdout.strip(),
                     "isolation_tier": "DOCKER_CONTAINER",
                     "wsl_distros_detected": [],
+                    "auto_started": False,
                 }
         except Exception as exc:
             _LOG.debug("Native Docker probe failed cleanly: %s", exc)
@@ -136,28 +144,68 @@ def detect_docker_backend(timeout_sec: float = 4.0) -> Dict[str, Any]:
         )
         for distro in wsl2_candidates:
             dname = str(distro.get("name", ""))
+            state_str = str(distro.get("state", "")).lower()
+            probe_timeout = max(float(timeout_sec), 12.0 if state_str != "running" else float(timeout_sec))
             for use_root in (False, True):
                 prefix = [wsl_bin, "-d", dname] + (["-u", "root"] if use_root else []) + ["--"]
                 try:
                     info_proc = subprocess.run(
                         prefix + ["docker", "info", "--format", "{{.ServerVersion}}"],
                         capture_output=True,
-                        text=True,
-                        timeout=timeout_sec,
+                        timeout=probe_timeout,
                         shell=False,
                     )
                     if info_proc.returncode == 0:
+                        ver_out = _decode_wsl_bytes(info_proc.stdout).strip()
                         return {
                             "available": True,
                             "backend": "wsl2",
                             "wsl_distro": dname,
                             "wsl_use_root": use_root,
-                            "server_version": info_proc.stdout.strip(),
+                            "server_version": ver_out,
                             "isolation_tier": "WSL2_DOCKER_CONTAINER",
                             "wsl_distros_detected": distros,
+                            "auto_started": False,
                         }
                 except Exception as exc:
                     _LOG.debug("WSL2 Docker probe in '%s' (root=%s) failed: %s", dname, use_root, exc)
+
+            if should_auto_start:
+                root_prefix = [wsl_bin, "-d", dname, "-u", "root", "--"]
+                try:
+                    which_d = subprocess.run(
+                        root_prefix + ["which", "dockerd"],
+                        capture_output=True,
+                        timeout=probe_timeout,
+                        shell=False,
+                    )
+                    if which_d.returncode == 0:
+                        subprocess.run(
+                            root_prefix + ["service", "docker", "start"],
+                            capture_output=True,
+                            timeout=max(10.0, probe_timeout),
+                            shell=False,
+                        )
+                        recheck = subprocess.run(
+                            root_prefix + ["docker", "info", "--format", "{{.ServerVersion}}"],
+                            capture_output=True,
+                            timeout=probe_timeout,
+                            shell=False,
+                        )
+                        if recheck.returncode == 0:
+                            ver_out = _decode_wsl_bytes(recheck.stdout).strip()
+                            return {
+                                "available": True,
+                                "backend": "wsl2",
+                                "wsl_distro": dname,
+                                "wsl_use_root": True,
+                                "server_version": ver_out,
+                                "isolation_tier": "WSL2_DOCKER_CONTAINER",
+                                "wsl_distros_detected": distros,
+                                "auto_started": True,
+                            }
+                except Exception as exc:
+                    _LOG.debug("WSL2 Docker auto-start in '%s' failed: %s", dname, exc)
 
     return {
         "available": False,
@@ -167,6 +215,7 @@ def detect_docker_backend(timeout_sec: float = 4.0) -> Dict[str, Any]:
         "server_version": None,
         "isolation_tier": "PROCESS_WORKTREE",
         "wsl_distros_detected": distros,
+        "auto_started": False,
     }
 
 
@@ -380,6 +429,11 @@ class DockerSandboxDriver:
                     cmd_list.extend(["-e", f"{k}={v}"])
 
         cmd_str = command if isinstance(command, str) else " ".join(shlex.quote(str(x)) for x in command)
+        host_py = sys.executable or ""
+        if host_py and (os.name == "nt" or self.backend == "wsl2"):
+            for variant in (f'"{host_py}"', f"'{host_py}'", shlex.quote(host_py), host_py):
+                if variant in cmd_str:
+                    cmd_str = cmd_str.replace(variant, "python3")
         cmd_list.extend([
             "-v",
             f"{mount_src}:/workspace:rw",
@@ -674,7 +728,7 @@ def probe_sandbox_environment() -> Dict[str, Any]:
 def create_sandbox_driver(mode: str = "auto", **kwargs: Any) -> Union[DockerSandboxDriver, IsolatedWorktreeProcessDriver]:
     m = str(mode or "auto").strip().lower()
     if m == "docker":
-        info = detect_docker_backend()
+        info = detect_docker_backend(auto_start_wsl_docker=True)
         if not info.get("available"):
             raise RuntimeError("Requested sandbox mode 'docker', but Docker daemon is not running")
         kwargs.setdefault("backend", info.get("backend", "native"))
@@ -682,7 +736,7 @@ def create_sandbox_driver(mode: str = "auto", **kwargs: Any) -> Union[DockerSand
         kwargs.setdefault("wsl_use_root", bool(info.get("wsl_use_root", False)))
         return DockerSandboxDriver(**kwargs)
     if m == "auto":
-        info = detect_docker_backend()
+        info = detect_docker_backend(auto_start_wsl_docker=True)
         if info.get("available"):
             kwargs.setdefault("backend", info.get("backend", "native"))
             kwargs.setdefault("wsl_distro", info.get("wsl_distro"))

@@ -364,6 +364,127 @@ def _recall_promoted_instincts(
     return [item[2] for item in scored[: max(1, int(limit))]]
 
 
+_COCHANGE_HEAD_CACHE: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+
+
+def _read_git_head_fast(root_path: Path) -> str:
+    head_file = root_path / ".git" / "HEAD"
+    if not head_file.is_file():
+        return ""
+    try:
+        raw = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if raw.startswith("ref: "):
+            ref_path = root_path / ".git" / raw[5:].strip()
+            if ref_path.is_file():
+                return ref_path.read_text(encoding="utf-8", errors="ignore").strip()
+        return raw
+    except OSError:
+        return ""
+
+
+def _recall_bitemporal_facts(
+    prompt_tokens: List[str],
+    root_path: Path,
+    limit: int = 2,
+) -> List[Dict[str, Any]]:
+    """Consulta en modo ?mode=ro hechos bitemporales vigentes sin crear DB si no existe."""
+    import sqlite3
+    from aleph_core.config import get_runtime_dir
+
+    env_db = os.environ.get("ALEPH_CLOUD_MEMORY_DB", "").strip()
+    db_path = env_db if env_db else os.path.join(get_runtime_dir(str(root_path)), "cloud_memory_cache.db")
+    if not os.path.isfile(db_path):
+        return []
+
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT fact_id, entity, relation, value_text, confidence
+            FROM temporal_facts
+            WHERE valid_until IS NULL
+            ORDER BY confidence DESC, valid_from DESC
+            LIMIT 40
+            """
+        ).fetchall()
+    except Exception:
+        return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if not rows:
+        return []
+
+    p_toks = set(prompt_tokens)
+    scored: List[Tuple[float, float, Dict[str, Any]]] = []
+    for r in rows:
+        rd = dict(r)
+        blob = f"{rd.get('entity', '')} {rd.get('relation', '')} {rd.get('value_text', '')}".lower().replace("_", " ").replace("-", " ")
+        r_toks = set(_tokenize(blob))
+        overlap = float(len(p_toks & r_toks)) if p_toks else 0.0
+        conf = float(rd.get("confidence", 0.85))
+        scored.append((
+            overlap,
+            conf,
+            {
+                "fact_id": str(rd.get("fact_id", "")),
+                "entity": str(rd.get("entity", "")),
+                "relation": str(rd.get("relation", "")),
+                "value_text": str(rd.get("value_text", "")),
+                "confidence": conf,
+                "overlap": int(overlap),
+            },
+        ))
+    scored.sort(key=lambda item: (-item[0], -item[1], item[2]["fact_id"]))
+    return [item[2] for item in scored[: max(1, int(limit))]]
+
+
+def _recall_git_cochange_hints(
+    root_path: Path,
+    changed_files: List[str],
+    top_k: int = 3,
+) -> List[Dict[str, Any]]:
+    """Devuelve archivos acoplados históricamente al archivo cambiado (cacheado por HEAD)."""
+    if not changed_files or not (root_path / ".git").exists():
+        return []
+    raw_first = str(changed_files[0] or "").replace("\\", "/").lstrip("./")
+    if not raw_first:
+        return []
+    head_sha = _read_git_head_fast(root_path)
+    cache_key = (str(root_path), head_sha, raw_first)
+    cached = _COCHANGE_HEAD_CACHE.get(cache_key)
+    if cached is not None:
+        return list(cached)
+
+    try:
+        from aleph_core.router.polyglot_lsp import compute_git_cochange_graph
+
+        rep = compute_git_cochange_graph(
+            str(root_path),
+            max_commits=80,
+            target_file=raw_first,
+            top_k=top_k,
+        )
+        coupled = [
+            c for c in rep.get("coupled_files", [])
+            if float(c.get("p_given_target", 0.0)) >= 0.40
+        ]
+    except Exception:
+        coupled = []
+
+    if len(_COCHANGE_HEAD_CACHE) >= 128:
+        _COCHANGE_HEAD_CACHE.clear()
+    _COCHANGE_HEAD_CACHE[cache_key] = list(coupled)
+    return coupled
+
+
 class ExecutivePreflight:
     """Controlador Ejecutivo Pre-Flight con Matriz Pareto 6 Ejes, Autoconciencia JIT y Auto-Recall Bitácora."""
 
@@ -460,6 +581,8 @@ class ExecutivePreflight:
         recalled_rules = _recall_top_rules(prompt_lower, root_path, limit=3)
         prompt_tokens = _tokenize(prompt_lower)
         promoted_instincts_recalled = _recall_promoted_instincts(prompt_tokens, root_path, limit=2)
+        bitemporal_facts_recalled = _recall_bitemporal_facts(prompt_tokens, root_path, limit=2)
+        cochange_coupled_files = _recall_git_cochange_hints(root_path, files, top_k=3)
         context_glossary_hits, out_of_scope_constraints = _scan_context_and_oos(root_path, prompt_tokens)
         spec_workflow_mode = _classify_spec_workflow(prompt_lower, files)
 
@@ -478,6 +601,15 @@ class ExecutivePreflight:
             top_inst = promoted_instincts_recalled[0]
             inst_snip = _clean_word_truncate(str(top_inst.get("rule_text", "")), 64)
             brief_lines.append(f"[INSTINCT] {top_inst.get('domain', 'general')}: {inst_snip}")
+        if bitemporal_facts_recalled:
+            top_fact = bitemporal_facts_recalled[0]
+            val_snip = _clean_word_truncate(str(top_fact.get("value_text", "")), 48)
+            brief_lines.append(f"[FACT] {top_fact.get('entity', '')}.{top_fact.get('relation', '')}={val_snip}")
+        if cochange_coupled_files:
+            top_cc = cochange_coupled_files[0]
+            cc_name = os.path.basename(str(top_cc.get("file", "")))
+            cc_prob = round(float(top_cc.get("p_given_target", 0.0)), 2)
+            brief_lines.append(f"[COCHANGE] {cc_name}(p={cc_prob})")
         if spec_workflow_mode == "ADAPTIVE_SPEC_GRILL_TDD":
             brief_lines.append("[WORKFLOW] grill-me -> spec -> tdd -> bead")
         if context_glossary_hits and spec_workflow_mode == "ADAPTIVE_SPEC_GRILL_TDD":
@@ -520,6 +652,8 @@ class ExecutivePreflight:
             "proactive_tools_selected": tools_selected,
             "bitacora_rules_recalled": recalled_rules,
             "promoted_instincts_recalled": promoted_instincts_recalled,
+            "bitemporal_facts_recalled": bitemporal_facts_recalled,
+            "cochange_coupled_files": cochange_coupled_files,
             "execution_strategy": execution_strategy,
             "spec_workflow_mode": spec_workflow_mode,
             "context_glossary_hits": context_glossary_hits,

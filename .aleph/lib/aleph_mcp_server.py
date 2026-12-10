@@ -175,6 +175,13 @@ class AlephIDEHooksRunner:
         return False
 
     def _on_session_start(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        try:
+            from aleph_core.autonomous.autonomic_os import trigger_background_sync
+
+            trigger_background_sync(str(_REPO_ROOT), reason="session_start")
+        except Exception as exc:
+            _LOG.debug("SessionStart background sync skipped: %s", exc)
+
         if self._agents_rule_is_active() and not bool(payload.get("forceInjectKernel", False)):
             return {"injectSteps": []}
         if self._hook_already_injected(payload, "SessionStart", "v33_kernel"):

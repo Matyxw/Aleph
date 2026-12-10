@@ -292,6 +292,12 @@ def create_remote_mcp_app(config: Optional[RemoteMCPConfig] = None, mcp_server: 
     srv_lock = threading.Lock()
     exec_lock = threading.Lock()
     executor_holder: List[Optional[ThreadPoolExecutor]] = [None]
+    cloud_memory_state: Dict[str, Any] = {
+        "ready": False,
+        "last_sync_epoch": 0.0,
+        "refreshing": False,
+    }
+    cloud_lock = threading.Lock()
 
     def _get_executor() -> ThreadPoolExecutor:
         with exec_lock:
@@ -307,19 +313,52 @@ def create_remote_mcp_app(config: Optional[RemoteMCPConfig] = None, mcp_server: 
                 server = AlephUniversalMCPServer()
             return server
 
+    def _sync_cloud_memory_once(target_rt_dir: Optional[str] = None) -> None:
+        if os.environ.get("ALEPH_DISABLE_AUTO_SYNC", "").strip() in ("1", "true", "TRUE"):
+            return
+        rt_dir = target_rt_dir
+        with cloud_lock:
+            if cloud_memory_state.get("refreshing"):
+                return
+            cloud_memory_state["refreshing"] = True
+        try:
+            from aleph_core.config import get_runtime_dir
+            from aleph_core.evolution.meta_harness_h2 import GraduatedInstinctRegistry
+            from aleph_core.memory.cloud_sync import BitemporalMemoryGraph, SupabaseCloudSyncClient
+
+            if rt_dir is None:
+                rt_dir = get_runtime_dir()
+            if not rt_dir or not os.path.isdir(rt_dir):
+                return
+            client = SupabaseCloudSyncClient(timeout_sec=4.0)
+            if not client.is_configured():
+                return
+            if not os.path.isdir(rt_dir):
+                return
+            client.sync_instincts(GraduatedInstinctRegistry(db_path=os.path.join(rt_dir, "instincts.db")))
+            client.sync_temporal_facts(BitemporalMemoryGraph(db_path=os.path.join(rt_dir, "cloud_memory_cache.db")))
+            cloud_memory_state["ready"] = True
+            cloud_memory_state["last_sync_epoch"] = time.time()
+        except Exception as exc:
+            _AUDIT_LOG.debug("Cloud memory warmup/refresh skipped cleanly: %s", exc)
+        finally:
+            with cloud_lock:
+                cloud_memory_state["refreshing"] = False
+
     def _warmup_runtime() -> Any:
         srv = _get_server()
         from aleph_core.security.aegis_shield import AegisShield
         from aleph_core.verification.z3_prover import Z3VerificationEngine
 
         _ = (AegisShield, Z3VerificationEngine)
-        # Pre-calienta HippoRAG2 / Bitacora / FTS5 antes de abrir tráfico en Render
+        # Pre-calienta HippoRAG2 / Bitacora / FTS5 y sincroniza memoria cloud en Render (/tmp)
         try:
             srv.handle_jsonrpc_request(
                 {"jsonrpc": "2.0", "id": 0, "method": "tools/call", "params": {"name": "aleph_bitacora_vault_status_and_telemetry", "arguments": {}}}
             )
         except Exception as exc:
             _AUDIT_LOG.debug("warmup telemetry skipped: %s", exc)
+        _sync_cloud_memory_once()
         return srv
 
     def _exec_rpc(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -333,6 +372,7 @@ def create_remote_mcp_app(config: Optional[RemoteMCPConfig] = None, mcp_server: 
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
+        cloud_memory_state["lifespan_started"] = True
         ex = _get_executor()
         if server is None:
             await asyncio.get_running_loop().run_in_executor(ex, _warmup_runtime)
@@ -364,7 +404,11 @@ def create_remote_mcp_app(config: Optional[RemoteMCPConfig] = None, mcp_server: 
                 or ""
             ).strip()
         )
-        return JSONResponse({"status": "ok", "cloud_sync_configured": cloud_ok})
+        return JSONResponse({
+            "status": "ok",
+            "cloud_sync_configured": cloud_ok,
+            "cloud_memory_ready": bool(cloud_memory_state.get("ready", False)),
+        })
 
     async def protected_resource_metadata(_req: Request) -> JSONResponse:
         return JSONResponse(
@@ -432,6 +476,24 @@ def create_remote_mcp_app(config: Optional[RemoteMCPConfig] = None, mcp_server: 
 
         loop = asyncio.get_running_loop()
         executor = _get_executor()
+
+        cloud_env_ok = bool(
+            (os.environ.get("ALEPH_SUPABASE_URL") or os.environ.get("SUPABASE_URL") or "").strip()
+            and (os.environ.get("ALEPH_SUPABASE_KEY") or os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
+        )
+        if (
+            cloud_env_ok
+            and cloud_memory_state.get("lifespan_started", False)
+            and os.environ.get("ALEPH_DISABLE_AUTO_SYNC", "").strip() != "1"
+            and (time.time() - float(cloud_memory_state.get("last_sync_epoch", 0.0))) >= 300.0
+            and not cloud_memory_state.get("refreshing", False)
+        ):
+            from aleph_core.config import get_runtime_dir
+
+            req_rt_dir = get_runtime_dir()
+            with cloud_lock:
+                cloud_memory_state["last_sync_epoch"] = time.time()
+            executor.submit(_sync_cloud_memory_once, req_rt_dir)
 
         if method == "tools/list":
             full_sov = await asyncio.wait_for(

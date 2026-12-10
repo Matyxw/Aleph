@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import asdict
 import ast
 import math
+import os
 import re
 import threading
 import uuid
@@ -725,6 +726,147 @@ class _MCPDefaultArgsDict(dict):
         if default is not None:
             return default
         return self._fallback_for(key)
+
+
+_SYNCED_CLOUD_CACHE: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
+
+
+def _safe_file_sig(path: str) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _read_synced_cloud_context(query: str = "", limit: int = 3) -> Dict[str, Any]:
+    """Lee instintos promovidos y hechos bitemporales sincronizados en modo strictly ?mode=ro (--read-only safe)."""
+    import os as _os
+    import sqlite3 as _sqlite3
+    from aleph_core.config import get_runtime_dir
+
+    rt_dir = get_runtime_dir()
+    inst_db = _os.path.join(rt_dir, "instincts.db")
+    facts_db = _os.path.join(rt_dir, "cloud_memory_cache.db")
+    q_norm = str(query or "")
+    cap = max(1, min(int(limit), 10))
+    cache_key = (
+        rt_dir,
+        q_norm,
+        cap,
+        _safe_file_sig(inst_db),
+        _safe_file_sig(inst_db + "-wal"),
+        _safe_file_sig(facts_db),
+        _safe_file_sig(facts_db + "-wal"),
+    )
+    cached = _SYNCED_CLOUD_CACHE.get(cache_key)
+    if cached is not None:
+        return {
+            "synced_instincts_count": cached.get("synced_instincts_count", 0),
+            "synced_bitemporal_facts_count": cached.get("synced_bitemporal_facts_count", 0),
+            "synced_instincts": list(cached.get("synced_instincts", [])),
+            "synced_bitemporal_facts": list(cached.get("synced_bitemporal_facts", [])),
+        }
+
+    q_tokens = set(re.findall(r"[a-z0-9_]{2,}", q_norm.lower()))
+
+    synced_instincts: List[Dict[str, Any]] = []
+    inst_count = 0
+    if _os.path.isfile(inst_db):
+        conn = None
+        try:
+            uri = Path(inst_db).resolve().as_uri() + "?mode=ro"
+            conn = _sqlite3.connect(uri, uri=True, timeout=0.8)
+            conn.row_factory = _sqlite3.Row
+            rows = conn.execute(
+                "SELECT instinct_id, pattern_sig, domain, rule_text, confidence FROM instincts WHERE status = 'promoted' AND confidence >= 0.80"
+            ).fetchall()
+            inst_count = len(rows)
+            scored_i: List[Tuple[int, float, Dict[str, Any]]] = []
+            for row in rows:
+                rd = dict(row)
+                toks = set(re.findall(r"[a-z0-9_]{2,}", f"{rd.get('domain', '')} {rd.get('pattern_sig', '')} {rd.get('rule_text', '')}".lower()))
+                ov = len(q_tokens & toks) if q_tokens else 1
+                scored_i.append((
+                    ov,
+                    float(rd.get("confidence", 0.80)),
+                    {
+                        "instinct_id": str(rd.get("instinct_id", "")),
+                        "pattern_sig": str(rd.get("pattern_sig", "")),
+                        "domain": str(rd.get("domain", "")),
+                        "rule_text": str(rd.get("rule_text", "")),
+                        "confidence": float(rd.get("confidence", 0.80)),
+                    },
+                ))
+            scored_i.sort(key=lambda x: (-x[0], -x[1], x[2].get("instinct_id", "")))
+            synced_instincts = [item[2] for item in scored_i[:cap] if (not q_tokens or item[0] > 0)]
+            if not synced_instincts and scored_i:
+                synced_instincts = [item[2] for item in scored_i[:cap]]
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Read synced instincts skipped cleanly: %s", exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception as exc:
+                    logging.getLogger(__name__).debug("Close synced instincts conn: %s", exc)
+
+    synced_facts: List[Dict[str, Any]] = []
+    facts_count = 0
+    if _os.path.isfile(facts_db):
+        conn_f = None
+        try:
+            uri_f = Path(facts_db).resolve().as_uri() + "?mode=ro"
+            conn_f = _sqlite3.connect(uri_f, uri=True, timeout=0.8)
+            conn_f.row_factory = _sqlite3.Row
+            rows_f = conn_f.execute(
+                "SELECT fact_id, entity, relation, value_text, confidence FROM temporal_facts WHERE valid_until IS NULL"
+            ).fetchall()
+            facts_count = len(rows_f)
+            scored_f: List[Tuple[int, float, Dict[str, Any]]] = []
+            for row_f in rows_f:
+                rd = dict(row_f)
+                toks = set(re.findall(r"[a-z0-9_]{2,}", f"{rd.get('entity', '')} {rd.get('relation', '')} {rd.get('value_text', '')}".lower()))
+                ov = len(q_tokens & toks) if q_tokens else 1
+                scored_f.append((
+                    ov,
+                    float(rd.get("confidence", 0.85)),
+                    {
+                        "fact_id": str(rd.get("fact_id", "")),
+                        "entity": str(rd.get("entity", "")),
+                        "relation": str(rd.get("relation", "")),
+                        "value_text": str(rd.get("value_text", "")),
+                        "confidence": float(rd.get("confidence", 0.85)),
+                    },
+                ))
+            scored_f.sort(key=lambda x: (-x[0], -x[1], x[2].get("fact_id", "")))
+            synced_facts = [item[2] for item in scored_f[:cap] if (not q_tokens or item[0] > 0)]
+            if not synced_facts and scored_f:
+                synced_facts = [item[2] for item in scored_f[:cap]]
+        except Exception as exc:
+            logging.getLogger(__name__).debug("Read synced bitemporal facts skipped cleanly: %s", exc)
+        finally:
+            if conn_f is not None:
+                try:
+                    conn_f.close()
+                except Exception as exc:
+                    logging.getLogger(__name__).debug("Close synced facts conn: %s", exc)
+
+    result_payload = {
+        "synced_instincts_count": inst_count,
+        "synced_bitemporal_facts_count": facts_count,
+        "synced_instincts": synced_instincts,
+        "synced_bitemporal_facts": synced_facts,
+    }
+    if len(_SYNCED_CLOUD_CACHE) >= 64:
+        _SYNCED_CLOUD_CACHE.clear()
+    _SYNCED_CLOUD_CACHE[cache_key] = result_payload
+    return {
+        "synced_instincts_count": inst_count,
+        "synced_bitemporal_facts_count": facts_count,
+        "synced_instincts": list(synced_instincts),
+        "synced_bitemporal_facts": list(synced_facts),
+    }
 
 
 class AlephUniversalMCPServer:
@@ -1498,10 +1640,13 @@ class AlephUniversalMCPServer:
                 if len(q_cache) >= 256:
                     q_cache.clear()
                 q_cache[cache_key] = results
+            cloud_ctx = _read_synced_cloud_context(query=q_str, limit=min(5, max(1, k_int)))
             return {
                 "status": "OK",
                 "total_vault_rules": len(eng_omega.rules),
                 "results": list(results),
+                "synced_instincts": cloud_ctx.get("synced_instincts", []),
+                "synced_bitemporal_facts": cloud_ctx.get("synced_bitemporal_facts", []),
             }
 
         elif tool_name == "aleph_bitacora_enforce_pre_turn_gate":
@@ -1538,6 +1683,7 @@ class AlephUniversalMCPServer:
             shard_counts: Dict[str, int] = {}
             for r in eng_omega.rules:
                 shard_counts[r.shard] = shard_counts.get(r.shard, 0) + 1
+            cloud_ctx = _read_synced_cloud_context(query="", limit=1)
             return {
                 "status": "OK" if chain_ok else "TAMPER_DETECTED",
                 "kernel_version": "33.0.0",
@@ -1547,6 +1693,8 @@ class AlephUniversalMCPServer:
                 "merkle_root_sha256": merkle_root,
                 "violations": violations,
                 "shard_breakdown": {sh: shard_counts[sh] for sh in sorted(shard_counts)},
+                "synced_instincts_count": int(cloud_ctx.get("synced_instincts_count", 0)),
+                "synced_bitemporal_facts_count": int(cloud_ctx.get("synced_bitemporal_facts_count", 0)),
             }
 
         elif tool_name == "aleph_ide_lifecycle_hook_and_hygiene_gate":

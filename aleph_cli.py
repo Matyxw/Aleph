@@ -41,20 +41,18 @@ SAFE_AUTO_APPROVE_TOOLS = [
 def _build_sovereign_agents_md() -> str:
     return (
         "---\n"
-        "description: Kernel Ejecutivo El Aleph v33.0.0 Sovereign (JIT, Pareto 6D, Bitácora, Z3, Auto-GEPA)\n"
+        "description: Kernel Ejecutivo El Aleph v33.0.0 Sovereign (Autonomic OS, JIT, Pareto 6D, Bitácora, Z3)\n"
         "always-active: true\n"
         "---\n"
         "<el_aleph_sovereign_mandate>\n"
-        "El Aleph v33.0.0 Sovereign (MCP el-aleph-sovereign, CLI aleph). Activación proactiva sin esperar orden:\n"
-        "1. Autoconciencia JIT (perfil sovereign): aleph_verify_and_repair, aleph_apply_semantic_patch, "
+        "El Aleph v33.0.0 Sovereign (MCP el-aleph-sovereign, CLI aleph). Una sola mente autonómica proactiva:\n"
+        "1. Autoconciencia JIT (12 tools): aleph_verify_and_repair, aleph_apply_semantic_patch, "
         "aleph_run_optimality_tournament, aleph_bitacora_query_hipporag2_ppr, aleph_bitacora_enforce_pre_turn_gate, "
         "aleph_bitacora_learn_experiential_rule, aleph_omega_dgm_alphaevolve_self_improve, "
         "aleph_bitacora_vault_status_and_telemetry, aleph_analyze_interprocedural_taint, aleph_verify_deep_supabase_rls "
-        "y aleph_discover_or_invoke (discover/invoke para UI/UX, RepoMap, DDL, SSRF).\n"
-        "2. Orquestación Proactiva: aplicá Top-3 Bitácora pre-turno y git-gate --changed-only Z3 antes de responder.\n"
-        "3. Pareto 6 Ejes: optimizá Tiempo, Esfuerzo/Cómputo, Calidad, Costo Oportunidad, Escalabilidad y Riesgo.\n"
-        "4. Cero-Mediocridad: cero placeholders TODO/pass; elegí SOTA Pareto-dominante.\n"
-        "5. Meta-Bucle: auto-auditá y habilitá auto-GEPA (0% regresión, SHA-256). trust:false: checkpoint humano SOLO en acciones destructivas.\n"
+        "y aleph_discover_or_invoke.\n"
+        "2. Sistema Nervioso Autónomo: auto-sync Supabase, auto-rewind CAS, auto-Docker WSL2 y ruff+Z3+ColdReviewer activos.\n"
+        "3. Pareto 6D & Cero-Mediocridad: Top-3 Bitácora/Instintos/Hechos + git-gate Z3; cero TODO/pass; checkpoint humano SOLO destructivo.\n"
         "</el_aleph_sovereign_mandate>\n"
     )
 
@@ -1776,6 +1774,64 @@ def cmd_sandbox(argv: Optional[List[str]] = None) -> int:
     return 0
 
 
+def cmd_autonomic(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para el Sistema Nervioso Autónomo 24/7."""
+    import argparse
+    from aleph_core.autonomous.autonomic_os import (
+        get_autonomic_daemon_status,
+        install_windows_autonomic_daemon,
+        run_autonomic_pulse,
+        uninstall_windows_autonomic_daemon,
+    )
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph autonomic")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+
+    pp = sub.add_parser("pulse")
+    pp.add_argument("--no-cloud", action="store_true")
+    pp.add_argument("--no-notify", action="store_true")
+    pp.add_argument("--check-docker", action="store_true")
+
+    sub.add_parser("status")
+
+    pi = sub.add_parser("install-daemon")
+    pi.add_argument("--interval", type=int, default=15)
+    pi.add_argument("--dry-run", action="store_true")
+
+    sub.add_parser("uninstall-daemon")
+
+    ns = p.parse_args(raw_args)
+    repo_root = str(Path(__file__).resolve().parent)
+
+    if ns.subcmd == "pulse":
+        rep = run_autonomic_pulse(
+            repo_root=repo_root,
+            sync_cloud=(not ns.no_cloud),
+            notify=(not ns.no_notify),
+            check_docker=bool(ns.check_docker),
+        )
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0 if rep.get("status") in ("SILENT_OK", "ACTION_REQUIRED", "SKIPPED_LOCKED") else 1
+
+    if ns.subcmd == "status":
+        print(json.dumps(get_autonomic_daemon_status(repo_root=repo_root), indent=2, ensure_ascii=False))
+        return 0
+
+    if ns.subcmd == "install-daemon":
+        res = install_windows_autonomic_daemon(
+            repo_root=repo_root,
+            interval_minutes=ns.interval,
+            dry_run=bool(ns.dry_run),
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("installed") else 1
+
+    res = uninstall_windows_autonomic_daemon()
+    print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0 if res.get("uninstalled") else 1
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "benchmark"
     if cmd == "seal-sync":
@@ -1902,6 +1958,8 @@ if __name__ == "__main__":
         sys.exit(cmd_rewind())
     elif cmd == "sandbox":
         sys.exit(cmd_sandbox())
+    elif cmd == "autonomic":
+        sys.exit(cmd_autonomic())
     else:
         active_cmds = (
             "seal-sync, bitacora-status, bitacora-search, bitacora-enforce, bitacora-learn, "
@@ -1909,7 +1967,7 @@ if __name__ == "__main__":
             "evolve, mcp-serve, mcp-prod-serve, mcp-http, mcp-config, mcp-client, git-gate, "
             "cleanliness, ab-eval, visual-audit, studio-status, fetch-hdri, encode-scroll, "
             "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch, harness2, rlm, "
-            "instinct, heartbeat, export-rl, lsp, llm-backends, cloud, rewind, sandbox"
+            "instinct, heartbeat, export-rl, lsp, llm-backends, cloud, rewind, sandbox, autonomic"
         )
         print(f"[ERROR] Unknown subcommand '{cmd}'. Active commands: {active_cmds}", file=sys.stderr)
         sys.exit(2)

@@ -123,6 +123,23 @@ def _validate_python_ast_fragment(code_content: str, payload: Dict[str, Any]) ->
         return f"Python AST SyntaxError at line {orig_exc.lineno}: {orig_exc.msg}"
 
 
+def _resolve_rewind_workspace_dir(target_path: str, repo_root: Path) -> Optional[Path]:
+    cand = Path(target_path)
+    if not cand.is_absolute():
+        cand = repo_root / cand
+    parent = cand.parent
+    if not parent.is_dir():
+        return None
+    cur = parent
+    for _ in range(3):
+        if any((cur / mk).exists() for mk in (".git", "pyproject.toml", "package.json")):
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return parent
+
+
 def evaluate_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
     cmd = str(payload.get("command", ""))
     code_content = str(
@@ -206,6 +223,25 @@ def evaluate_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
                 blocked = True
                 reasons.append(ast_err)
 
+    has_write_body = any(
+        payload.get(k) is not None
+        for k in ("content", "new_string", "Replacement", "code")
+    )
+    auto_rewind_info: Optional[Dict[str, Any]] = None
+    if (not blocked) and target_path and has_write_body and (payload.get("auto_rewind", True) is not False):
+        ws_dir = _resolve_rewind_workspace_dir(target_path, repo_root)
+        if ws_dir is not None:
+            try:
+                from aleph_core.autonomous.autonomic_os import ensure_auto_rewind_checkpoint
+
+                auto_rewind_info = ensure_auto_rewind_checkpoint(
+                    str(ws_dir),
+                    str(repo_root),
+                    session_id=str(payload.get("session_id") or ""),
+                )
+            except Exception as exc:
+                _LOG.debug("PreToolUse auto-rewind skipped cleanly: %s", exc)
+
     result: Dict[str, Any] = {
         "allowed": not blocked,
         "exit_code": 2 if blocked else 0,
@@ -215,6 +251,8 @@ def evaluate_pre_tool_use(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
     if layer0_advisory is not None:
         result["layer0_advisory"] = layer0_advisory
+    if auto_rewind_info is not None:
+        result["auto_rewind"] = auto_rewind_info
     return result
 
 

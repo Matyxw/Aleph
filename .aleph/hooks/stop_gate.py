@@ -319,6 +319,60 @@ def _run_bounded_auto_gepa(
     }
 
 
+def _run_incremental_ruff_gate(changed_files: List[str], repo_root: Path) -> Optional[Dict[str, Any]]:
+    if os.environ.get("ALEPH_DISABLE_STOP_RUFF", "").strip() == "1":
+        return None
+    existing_py: List[str] = []
+    for item in changed_files:
+        rel_str = str(item or "")
+        if not rel_str.lower().endswith(".py"):
+            continue
+        p = Path(rel_str)
+        if not p.is_file():
+            p = repo_root / rel_str
+        if p.is_file():
+            existing_py.append(str(p.resolve()))
+    if not existing_py:
+        return None
+
+    try:
+        from aleph_core.router.polyglot_lsp import _resolve_python_linter_cmd
+
+        ruff_cmd = _resolve_python_linter_cmd("ruff")
+        if not ruff_cmd:
+            return None
+        proc = subprocess.run(
+            [*ruff_cmd, "check", "--output-format", "json", "--no-cache", *existing_py],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            shell=False,
+        )
+        raw_items = json.loads(proc.stdout or "[]")
+        hard_errors: List[Dict[str, Any]] = []
+        warnings: List[Dict[str, Any]] = []
+        for d in raw_items:
+            if not isinstance(d, dict):
+                continue
+            code = str(d.get("code") or "RUFF")
+            loc = d.get("location", {}) if isinstance(d.get("location"), dict) else {}
+            entry = {
+                "file": str(d.get("filename", "")),
+                "line": int(loc.get("row", 1)),
+                "code": code,
+                "message": str(d.get("message", "")),
+            }
+            if code.startswith(("E9", "F821")):
+                hard_errors.append(entry)
+            else:
+                warnings.append(entry)
+        return {"checked": len(existing_py), "errors": hard_errors, "warnings": warnings}
+    except Exception as exc:
+        _LOG.debug("Incremental ruff check skipped cleanly: %s", exc)
+        return None
+
+
 def _extract_changed_files_from_diff(git_diff: str) -> List[str]:
     files: List[str] = []
     for line in git_diff.splitlines():
@@ -365,6 +419,15 @@ def evaluate_stop_gate(payload: Dict[str, Any]) -> Dict[str, Any]:
         changed_file_list = [str(x) for x in raw_changed]
     else:
         changed_file_list = []
+
+    ruff_diagnostics = _run_incremental_ruff_gate(changed_file_list, repo_root)
+    if ruff_diagnostics is not None and ruff_diagnostics.get("errors"):
+        allowed = False
+        verified = False
+        for rerr in ruff_diagnostics["errors"]:
+            msg = f"RUFF_HARD_ERROR [{rerr.get('code')}]: {rerr.get('file')}:{rerr.get('line')} {rerr.get('message')}"
+            reasons.append(msg)
+            blocking_issues.append(msg)
 
     diff_text = str(safe_payload.get("git_diff") or "")
     if not diff_text.strip() and safe_payload.get("run_cold_review") is True:
@@ -593,6 +656,15 @@ def evaluate_stop_gate(payload: Dict[str, Any]) -> Dict[str, Any]:
             _LOG.debug("ExternalEventLog in StopGate skipped cleanly: %s", exc)
 
     final_ok = bool(allowed and verified)
+    background_sync: Optional[Dict[str, Any]] = None
+    if final_ok and (instinct_recorded is not None or event_log_emitted) and os.environ.get("ALEPH_DISABLE_AUTO_SYNC", "").strip() != "1":
+        try:
+            from aleph_core.autonomous.autonomic_os import trigger_background_sync
+
+            background_sync = trigger_background_sync(str(repo_root), reason="stop_gate")
+        except Exception as exc:
+            _LOG.debug("StopGate background sync skipped cleanly: %s", exc)
+
     return {
         "allowed": final_ok,
         "reasons": reasons,
@@ -607,6 +679,7 @@ def evaluate_stop_gate(payload: Dict[str, Any]) -> Dict[str, Any]:
         "promoted_rule_ids": promoted_rule_ids,
         "incremental_z3_gate": z3_gate,
         "incremental_ui_gate": ui_gate,
+        "ruff_diagnostics": ruff_diagnostics,
         "cold_review_decision": cold_review_decision,
         "cold_review_blocking_findings": cold_review_blocking_findings,
         "cold_review_proof_hash": cold_review_proof_hash,
@@ -614,6 +687,7 @@ def evaluate_stop_gate(payload: Dict[str, Any]) -> Dict[str, Any]:
         "instincts_promoted": instincts_promoted,
         "event_log_emitted": event_log_emitted,
         "event_log_head_sha256": event_log_head_sha256,
+        "background_sync": background_sync,
         "polyglot_diagnostics": polyglot_diagnostics,
         **auto_gepa,
         "exit_code": 0 if final_ok else 1,

@@ -223,11 +223,11 @@ def _rule_matches_zero_division(rules: List[Any]) -> List[str]:
     return matched
 
 
-def _default_test_command(repo_path: Path) -> str:
-    py_exe = sys.executable or "python"
+def _default_test_command(repo_path: Path, use_container_python: bool = False) -> str:
+    py_exe = "python3" if use_container_python else f'"{sys.executable or "python"}"'
     if (repo_path / "tests").is_dir():
-        return f'"{py_exe}" -m unittest discover -s tests -q'
-    return f'"{py_exe}" -m unittest discover -q'
+        return f"{py_exe} -m unittest discover -s tests -q"
+    return f"{py_exe} -m unittest discover -q"
 
 
 def _deliver_to_isolated_branch(
@@ -494,7 +494,9 @@ class AutonomousRunner:
 
         rid = run_id or f"run_{uuid.uuid4().hex[:10]}"
         branch = delivery_branch or f"aleph/auto-{rid}"
-        cmd = test_command or _default_test_command(repo_path)
+        sandbox = create_sandbox_driver(mode=sandbox_mode or self.sandbox_mode)
+        in_docker = getattr(sandbox, "isolation_tier", "") in ("DOCKER_CONTAINER", "WSL2_DOCKER_CONTAINER")
+        cmd = test_command or _default_test_command(repo_path, use_container_python=in_docker)
 
         # Escaneo obligatorio AegisShield sobre objetivo y comando
         goal_scan = AegisShield.scan_text(f"{goal}\n{cmd}")
@@ -506,7 +508,6 @@ class AutonomousRunner:
                 "findings": goal_scan.findings,
             }
 
-        sandbox = create_sandbox_driver(mode=sandbox_mode or self.sandbox_mode)
         adapter = Gemini4AsymmetricAdapter(
             store=self.store,
             session_token_budget=self.session_token_budget,
