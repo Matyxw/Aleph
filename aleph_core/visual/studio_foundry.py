@@ -78,12 +78,23 @@ def detect_media_backends() -> Dict[str, Any]:
             has_shadcn = "shadcn" in (json.loads(Path(mcp_cfg).read_text(encoding="utf-8")).get("mcpServers") or {})
         except Exception as exc:
             _ = exc
+    forma_cli = False
+    forma_mcp = False
+    try:
+        from aleph_core.security.supply_chain_and_reach import detect_forma3d_backend
+
+        f3d = detect_forma3d_backend()
+        forma_cli = bool(f3d.get("cli_available"))
+        forma_mcp = bool(f3d.get("mcp_available"))
+    except Exception as exc:
+        _ = exc
     return {
         "blender_local": bl_bin is not None, "blender_path": bl_bin,
         "ffmpeg_local": ff_bin is not None, "ffmpeg_path": ff_bin,
         "node_portable": os.path.isfile(os.path.join(_TOOLS_DIR, "node", "node.exe")),
         "rtx_optix_ready": bl_bin is not None and shutil.which("nvidia-smi") is not None,
         "polyhaven_hdri": True, "shadcn_react_bits_mcp": has_shadcn,
+        "forma_3d_cli": forma_cli, "forma_3d_mcp": forma_mcp,
         "gemini_imagen_veo": bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")),
         "fal_ai_3d_video": bool(os.environ.get("FAL_KEY")),
         "tripo_3d": bool(os.environ.get("TRIPO_API_KEY")), "meshy_3d": bool(os.environ.get("MESHY_API_KEY")),

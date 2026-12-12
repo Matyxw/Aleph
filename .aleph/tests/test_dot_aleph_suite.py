@@ -823,7 +823,7 @@ class TestRonda11VisualSingularity(unittest.TestCase):
         cfg = os.path.join(os.path.expanduser("~"), ".gemini", "config", "skills")
         agents_dup = os.path.join(os.path.expanduser("~"), ".agents", "skills")
         dirs = sorted(d for d in os.listdir(cfg) if os.path.isdir(os.path.join(cfg, d)))
-        self.assertEqual(len(dirs), 23, f"Expected 23 orthogonal skills (16 visual + 7 frontier), found {len(dirs)}: {dirs}")
+        self.assertEqual(len(dirs), 25, f"Expected 25 orthogonal skills (16 visual + 7 R14 + ponytail + agent-reach), found {len(dirs)}: {dirs}")
         for d in dirs:
             self.assertFalse(os.path.exists(os.path.join(agents_dup, d)))
 

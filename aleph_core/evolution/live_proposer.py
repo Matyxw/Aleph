@@ -57,8 +57,24 @@ def detect_live_llm_backends(timeout_sec: float = 1.5) -> Dict[str, Any]:
         ollama_running = False
         ollama_models = []
 
-    if has_gemini:
+    compat_eps: List[Any] = []
+    try:
+        from aleph_core.router.llm_adapter import discover_openai_compat_endpoints
+
+        compat_eps = discover_openai_compat_endpoints(probe_local_timeout=min(float(timeout_sec), 1.0))
+    except Exception as exc:
+        _LOG.debug("OpenAI compat discovery skipped: %s", exc)
+        compat_eps = []
+
+    freellmapi_running = any(getattr(ep, "name", "") == "freellmapi_local" for ep in compat_eps)
+    compat_names = [str(getattr(ep, "name", "")) for ep in compat_eps]
+
+    if freellmapi_running:
+        recommended = "freellmapi_failover"
+    elif has_gemini:
         recommended = "gemini_api"
+    elif compat_names:
+        recommended = "openai_compat_failover"
     elif ollama_running and ollama_models:
         recommended = "ollama"
     else:
@@ -66,6 +82,8 @@ def detect_live_llm_backends(timeout_sec: float = 1.5) -> Dict[str, Any]:
 
     return {
         "gemini_api_ready": has_gemini,
+        "freellmapi_running": freellmapi_running,
+        "openai_compat_providers": compat_names,
         "ollama_cli_path": ollama_cli,
         "ollama_running": ollama_running,
         "ollama_models": ollama_models,
@@ -145,6 +163,23 @@ class LiveLLMHarnessProposer:
             except Exception as exc:
                 _LOG.warning("custom llm_callable failed safely: %s", exc)
                 return "", "custom_callable_error"
+
+        if self.provider in ("auto", "failover", "freellmapi"):
+            try:
+                from aleph_core.router.llm_adapter import (
+                    MultiProviderFailoverPool,
+                    discover_openai_compat_endpoints,
+                )
+
+                compat_eps = discover_openai_compat_endpoints(probe_local_timeout=1.0)
+                if compat_eps:
+                    pool_res = MultiProviderFailoverPool(compat_eps).chat_completion(system_prompt, user_prompt)
+                    self.calls_count += 1
+                    if pool_res.get("ok"):
+                        self.last_backend_used = f"failover:{pool_res.get('provider', 'compat')}"
+                        return str(pool_res.get("content") or ""), self.last_backend_used
+            except Exception as exc:
+                _LOG.warning("MultiProviderFailoverPool fallback cleanly: %s", exc)
 
         probe = detect_live_llm_backends(timeout_sec=1.5)
         use_gemini = (self.provider == "gemini") or (

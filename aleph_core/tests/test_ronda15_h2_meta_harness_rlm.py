@@ -641,5 +641,6 @@ class TestRonda15ElAlephH(unittest.TestCase):
         self.assertEqual(cd["pw"], [])
 
         mcp_cfg = json.loads((Path.home() / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
-        for srv_name in ("el-aleph-sovereign", "shadcn", "artemis"):
+        for srv_name in ("el-aleph-sovereign", "shadcn", "windows-mcp", "forma3d"):
             self.assertIn(srv_name, mcp_cfg.get("mcpServers", {}))
+        self.assertNotIn("artemis", mcp_cfg.get("mcpServers", {}))

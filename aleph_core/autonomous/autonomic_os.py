@@ -191,6 +191,7 @@ def run_autonomic_pulse(
     now_epoch: Optional[float] = None,
     cloud_client: Optional[Any] = None,
     notifier: Optional[Any] = None,
+    skills_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Ejecuta un ciclo autonómico completo (0 LLM calls) con lockfile, instintos, Beads, cloud y poda."""
     t0 = time.perf_counter()
@@ -290,7 +291,25 @@ def run_autonomic_pulse(
         if check_docker:
             docker_status = detect_docker_backend(auto_start_wsl_docker=True)
 
+        home_dir = os.path.expanduser("~")
+        target_skills = skills_dir or os.path.join(home_dir, ".gemini", "config", "skills")
+        skills_sc: Dict[str, Any] = {"passed": True, "skipped": True, "skills_dir": target_skills}
+        if os.path.isdir(target_skills):
+            try:
+                from aleph_core.security.supply_chain_and_reach import SkillSpectorAuditor
+
+                global_cache = os.path.join(home_dir, ".aleph", "skillspector_global_cache.json") if skills_dir is None else None
+                skills_sc = SkillSpectorAuditor.scan_if_changed(target_skills, cache_path=global_cache, repo_root=repo_abs)
+            except Exception as exc:
+                _LOG.warning("skills_supply_chain check warning: %s", exc)
+                skills_sc = {"passed": False, "error": str(exc), "skills_dir": target_skills}
+
         hb_status = str(hb_res.get("status", "SILENT_OK"))
+        if not skills_sc.get("passed", True):
+            hb_status = "ACTION_REQUIRED"
+            alerts = hb_res.setdefault("alerts", [])
+            if isinstance(alerts, list):
+                alerts.append("P0_SKILLS_SUPPLY_CHAIN_CRITICAL")
         new_state = {
             "last_pulse_utc": _dt.datetime.fromtimestamp(now_ts, tz=_dt.timezone.utc).isoformat(),
             "last_pulse_epoch": now_ts,
@@ -316,6 +335,7 @@ def run_autonomic_pulse(
             "cloud_sync": cloud_sync_res,
             "pruned": pruned,
             "docker_status": docker_status,
+            "skills_supply_chain": skills_sc,
             "state_path": state_path,
         }
     finally:

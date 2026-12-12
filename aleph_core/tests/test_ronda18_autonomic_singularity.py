@@ -479,7 +479,7 @@ def test_8_cli_autonomic_and_strict_global_invariants_under_3mb(tmp_path: Path) 
     skills_dir = Path.home() / ".gemini" / "config" / "skills"
     if skills_dir.is_dir():
         skill_names = sorted(d.name for d in skills_dir.iterdir() if d.is_dir() and (d / "SKILL.md").is_file())
-        assert len(skill_names) == 23
+        assert len(skill_names) == 25
         dup_dir = Path.home() / ".agents" / "skills"
         if dup_dir.is_dir():
             dup_names = {d.name for d in dup_dir.iterdir() if d.is_dir() and (d / "SKILL.md").is_file()}
@@ -488,8 +488,9 @@ def test_8_cli_autonomic_and_strict_global_invariants_under_3mb(tmp_path: Path) 
     mcp_cfg = Path.home() / ".gemini" / "config" / "mcp_config.json"
     if mcp_cfg.is_file():
         servers = json.loads(mcp_cfg.read_text(encoding="utf-8")).get("mcpServers", {})
-        for req_srv in ("artemis", "el-aleph-sovereign", "shadcn", "supabase"):
+        for req_srv in ("el-aleph-sovereign", "forma3d", "shadcn", "supabase", "windows-mcp"):
             assert req_srv in servers
+        assert "artemis" not in servers
 
     dockerfile_txt = (REPO_ROOT / "Dockerfile.mcp").read_text(encoding="utf-8")
     assert "10001" in dockerfile_txt and "ALEPH_RUNTIME_DIR" in dockerfile_txt

@@ -1756,10 +1756,11 @@ def cmd_rewind(argv: Optional[List[str]] = None) -> int:
 
 
 def cmd_sandbox(argv: Optional[List[str]] = None) -> int:
-    """Subcomando thin para diagnóstico combinado Docker/WSL2 + linters políglotas."""
+    """Subcomando thin para diagnóstico combinado Docker/WSL2 + linters políglotas + Windows-MCP."""
     import argparse
     from aleph_core.router.polyglot_lsp import detect_polyglot_diagnostic_backends
     from aleph_core.sandbox.driver import detect_docker_backend
+    from aleph_core.security.supply_chain_and_reach import detect_windows_mcp_backend
 
     raw_args = list(sys.argv[2:] if argv is None else argv)
     p = argparse.ArgumentParser(prog="aleph sandbox")
@@ -1770,6 +1771,7 @@ def cmd_sandbox(argv: Optional[List[str]] = None) -> int:
     print(json.dumps({
         "docker": detect_docker_backend(),
         "linters": detect_polyglot_diagnostic_backends(),
+        "windows_mcp": detect_windows_mcp_backend(),
     }, indent=2, ensure_ascii=False))
     return 0
 
@@ -1830,6 +1832,70 @@ def cmd_autonomic(argv: Optional[List[str]] = None) -> int:
     res = uninstall_windows_autonomic_daemon()
     print(json.dumps(res, indent=2, ensure_ascii=False))
     return 0 if res.get("uninstalled") else 1
+
+
+def cmd_skills_audit(argv: Optional[List[str]] = None) -> int:
+    """Audita el catálogo de skills contra NVIDIA/SkillSpector + AegisShield."""
+    import argparse
+    from aleph_core.security.supply_chain_and_reach import SkillSpectorAuditor
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph skills-audit")
+    p.add_argument("--dir", dest="skills_dir", default=os.path.join(str(Path.home()), ".gemini", "config", "skills"))
+    p.add_argument("--no-cache", action="store_true")
+    ns = p.parse_args(raw_args)
+    repo_root = str(Path(__file__).resolve().parent)
+    bl_def = os.path.join(str(Path.home()), ".aleph", "skillspector_baseline.yaml")
+    bl_path = bl_def if os.path.isfile(bl_def) else None
+
+    if ns.no_cache:
+        rep = SkillSpectorAuditor.scan_skills_directory(ns.skills_dir, baseline_path=bl_path)
+    else:
+        rep = SkillSpectorAuditor.scan_if_changed(ns.skills_dir, baseline_path=bl_path, repo_root=repo_root)
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0 if rep.get("passed", False) else 1
+
+
+def cmd_reach(argv: Optional[List[str]] = None) -> int:
+    """Extrae inteligencia web pública multi-canal vía Agent-Reach + firewall anti-SSRF/Aegis."""
+    import argparse
+    from aleph_core.security.supply_chain_and_reach import AgentReachBridge
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph reach")
+    p.add_argument("url")
+    ns = p.parse_args(raw_args)
+    try:
+        rep = AgentReachBridge.fetch_safe_intel(ns.url)
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        return 0 if rep.get("ok") else 1
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+        return 1
+
+
+def cmd_forma(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para diagnóstico y compilación CAD B-rep con Forma 3D."""
+    import argparse
+    from aleph_core.security.supply_chain_and_reach import Forma3DStudioBridge, detect_forma3d_backend
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph forma")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+    sub.add_parser("status")
+    pe = sub.add_parser("eval")
+    pe.add_argument("--script", required=True)
+    pe.add_argument("--out", required=True)
+    pe.add_argument("--render", default=None)
+    ns = p.parse_args(raw_args)
+
+    if ns.subcmd == "status":
+        print(json.dumps(detect_forma3d_backend(), indent=2, ensure_ascii=False))
+        return 0
+    script_txt = Path(ns.script).read_text(encoding="utf-8")
+    rep = Forma3DStudioBridge.compile_forma_script_to_glb(script_txt, ns.out, render_png=ns.render)
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0 if rep.get("ok") else 1
 
 
 if __name__ == "__main__":
@@ -1960,6 +2026,12 @@ if __name__ == "__main__":
         sys.exit(cmd_sandbox())
     elif cmd == "autonomic":
         sys.exit(cmd_autonomic())
+    elif cmd == "skills-audit":
+        sys.exit(cmd_skills_audit())
+    elif cmd == "reach":
+        sys.exit(cmd_reach())
+    elif cmd == "forma":
+        sys.exit(cmd_forma())
     else:
         active_cmds = (
             "seal-sync, bitacora-status, bitacora-search, bitacora-enforce, bitacora-learn, "
@@ -1967,7 +2039,8 @@ if __name__ == "__main__":
             "evolve, mcp-serve, mcp-prod-serve, mcp-http, mcp-config, mcp-client, git-gate, "
             "cleanliness, ab-eval, visual-audit, studio-status, fetch-hdri, encode-scroll, "
             "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch, harness2, rlm, "
-            "instinct, heartbeat, export-rl, lsp, llm-backends, cloud, rewind, sandbox, autonomic"
+            "instinct, heartbeat, export-rl, lsp, llm-backends, cloud, rewind, sandbox, autonomic, "
+            "skills-audit, reach, forma"
         )
         print(f"[ERROR] Unknown subcommand '{cmd}'. Active commands: {active_cmds}", file=sys.stderr)
         sys.exit(2)

@@ -442,7 +442,7 @@ class TestRonda14FrontierFusion(unittest.TestCase):
 
     def test_7_skills_catalog_defuddle_and_agent_browser_live(self):
         installed = sorted(d.name for d in SKILLS_DIR.iterdir() if d.is_dir())
-        self.assertEqual(len(installed), 23, f"Expected 23 skills, got {len(installed)}: {installed}")
+        self.assertEqual(len(installed), 25, f"Expected 25 skills, got {len(installed)}: {installed}")
         expected_7 = {"obsidian-markdown", "obsidian-bases", "json-canvas", "defuddle", "grill-me", "tdd", "diagnosing-bugs"}
         self.assertTrue(expected_7.issubset(set(installed)))
         for sname in installed:
@@ -528,5 +528,6 @@ class TestRonda14FrontierFusion(unittest.TestCase):
         self.assertNotIn("chown 10001:10001 /app/.aleph/runtime", df_txt)
 
         mcp_cfg = json.loads((Path.home() / ".gemini" / "config" / "mcp_config.json").read_text(encoding="utf-8"))
-        for srv_name in ("el-aleph-sovereign", "shadcn", "artemis"):
+        for srv_name in ("el-aleph-sovereign", "shadcn", "windows-mcp", "forma3d"):
             self.assertIn(srv_name, mcp_cfg.get("mcpServers", {}))
+        self.assertNotIn("artemis", mcp_cfg.get("mcpServers", {}))

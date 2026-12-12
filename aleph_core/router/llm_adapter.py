@@ -11,16 +11,21 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import ipaddress
 import json
+import logging
 import os
 import shutil
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_LOG = logging.getLogger(__name__)
 
 from aleph_core.config import DB_PATH
 from aleph_core.router.cost_router import SovereignCostRouter, load_gemini4_tier_profiles
@@ -351,3 +356,237 @@ class Gemini4AsymmetricAdapter:
         )
         self._record_telemetry(receipt)
         return receipt
+
+
+@dataclass(frozen=True)
+class OpenAICompatEndpoint:
+    name: str
+    base_url: str
+    api_key: str
+    model: str
+    priority: int = 50
+    timeout_sec: float = 45.0
+
+
+def _is_safe_endpoint_url(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(str(url or "").strip())
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in ("169.254.169.254", "metadata.google.internal", "metadata"):
+        return False
+    try:
+        if ipaddress.ip_address(host).is_link_local:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def _probe_freellmapi_local(base_url: str, timeout_sec: float) -> bool:
+    parsed = urllib.parse.urlparse(base_url)
+    root_url = f"{parsed.scheme}://{parsed.netloc}" if parsed.scheme and parsed.netloc else "http://127.0.0.1:3001"
+    for path in ("/api/ping", "/v1/models"):
+        try:
+            req = urllib.request.Request(f"{root_url}{path}", method="GET")
+            with urllib.request.urlopen(req, timeout=max(0.2, float(timeout_sec))) as resp:
+                if getattr(resp, "status", 0) in (200, 401):
+                    return True
+        except urllib.error.HTTPError as exc:
+            if exc.code in (200, 401):
+                return True
+        except Exception as exc:
+            _LOG.debug("FreeLLMAPI probe %s%s unavailable: %s", root_url, path, exc)
+    return False
+
+
+def discover_openai_compat_endpoints(probe_local_timeout: float = 1.0) -> List[OpenAICompatEndpoint]:
+    """Descubre endpoints OpenAI-compatible en orden determinista de prioridad (sin exponer secretos)."""
+    endpoints: List[OpenAICompatEndpoint] = []
+
+    explicit_free = os.environ.get("ALEPH_FREELLMAPI_URL", "").strip()
+    free_url = explicit_free or "http://127.0.0.1:3001/v1"
+    if _is_safe_endpoint_url(free_url) and (bool(explicit_free) or _probe_freellmapi_local(free_url, probe_local_timeout)):
+        endpoints.append(
+            OpenAICompatEndpoint(
+                name="freellmapi_local",
+                base_url=free_url,
+                api_key=os.environ.get("FREELLMAPI_API_KEY", "").strip() or "freellmapi-local",
+                model=os.environ.get("ALEPH_FREELLMAPI_MODEL", "").strip() or "auto",
+                priority=10,
+            )
+        )
+
+    groq_key = os.environ.get("GROQ_API_KEY", "").strip()
+    if groq_key:
+        endpoints.append(
+            OpenAICompatEndpoint(
+                name="groq",
+                base_url="https://api.groq.com/openai/v1",
+                api_key=groq_key,
+                model=os.environ.get("ALEPH_GROQ_MODEL", "").strip() or "llama-3.3-70b-versatile",
+                priority=20,
+            )
+        )
+
+    cerebras_key = os.environ.get("CEREBRAS_API_KEY", "").strip()
+    if cerebras_key:
+        endpoints.append(
+            OpenAICompatEndpoint(
+                name="cerebras",
+                base_url="https://api.cerebras.ai/v1",
+                api_key=cerebras_key,
+                model=os.environ.get("ALEPH_CEREBRAS_MODEL", "").strip() or "llama-3.3-70b",
+                priority=25,
+            )
+        )
+
+    openrouter_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if openrouter_key:
+        endpoints.append(
+            OpenAICompatEndpoint(
+                name="openrouter",
+                base_url="https://openrouter.ai/api/v1",
+                api_key=openrouter_key,
+                model=os.environ.get("ALEPH_OPENROUTER_MODEL", "").strip() or "openrouter/free",
+                priority=30,
+            )
+        )
+
+    custom_raw = os.environ.get("ALEPH_OPENAI_COMPAT_ENDPOINTS", "").strip()
+    if custom_raw:
+        try:
+            parsed_custom = json.loads(custom_raw)
+            if isinstance(parsed_custom, list):
+                for idx, item in enumerate(parsed_custom):
+                    if not isinstance(item, dict):
+                        continue
+                    burl = str(item.get("base_url") or "").strip()
+                    if not _is_safe_endpoint_url(burl):
+                        continue
+                    endpoints.append(
+                        OpenAICompatEndpoint(
+                            name=str(item.get("name") or f"custom_compat_{idx}").strip(),
+                            base_url=burl,
+                            api_key=str(item.get("api_key") or "").strip(),
+                            model=str(item.get("model") or "auto").strip(),
+                            priority=int(item.get("priority", 40)),
+                            timeout_sec=float(item.get("timeout_sec", 45.0)),
+                        )
+                    )
+        except Exception as exc:
+            _LOG.debug("ALEPH_OPENAI_COMPAT_ENDPOINTS ignored safely: %s", exc)
+
+    endpoints.sort(key=lambda ep: (ep.priority, ep.name))
+    return endpoints
+
+
+class MultiProviderFailoverPool:
+    """Pool de failover OpenAI-compatible en stdlib pura con cooldown anti-tormenta y cero fugas de secretos."""
+
+    def __init__(
+        self,
+        endpoints: List[OpenAICompatEndpoint],
+        cooldown_sec: float = 60.0,
+        http_caller: Optional[Callable[[str, Dict[str, str], bytes, float], Tuple[int, bytes]]] = None,
+    ) -> None:
+        self.endpoints = sorted(list(endpoints), key=lambda ep: (ep.priority, ep.name))
+        self.cooldown_sec = max(1.0, float(cooldown_sec))
+        self._http_caller = http_caller if http_caller is not None else self._default_http_caller
+        self._cooldown_until: Dict[str, float] = {}
+        self.failover_events: List[Dict[str, Any]] = []
+
+    @staticmethod
+    def _default_http_caller(url: str, headers: Dict[str, str], body: bytes, timeout_sec: float) -> Tuple[int, bytes]:
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=max(0.5, float(timeout_sec))) as resp:
+                return int(getattr(resp, "status", 200)), resp.read()
+        except urllib.error.HTTPError as exc:
+            return int(exc.code), exc.read()[:400]
+        except (OSError, TimeoutError) as exc:
+            return 599, str(exc).encode("utf-8", errors="replace")
+
+    def chat_completion(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 2048,
+        temperature: float = 0.2,
+        now_epoch: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        now_ts = float(now_epoch) if now_epoch is not None else time.time()
+        attempts = 0
+        failovers = 0
+        skipped_cooldown = 0
+
+        for ep in self.endpoints:
+            until = float(self._cooldown_until.get(ep.name, 0.0))
+            if until > now_ts:
+                skipped_cooldown += 1
+                continue
+
+            attempts += 1
+            url = f"{ep.base_url.rstrip('/')}/chat/completions"
+            payload_bytes = json.dumps({
+                "model": ep.model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "max_tokens": int(max_tokens),
+                "temperature": float(temperature),
+            }).encode("utf-8")
+            headers: Dict[str, str] = {"Content-Type": "application/json", "Accept": "application/json"}
+            if ep.api_key:
+                headers["Authorization"] = f"Bearer {ep.api_key}"
+
+            status, raw_body = self._http_caller(url, headers, payload_bytes, ep.timeout_sec)
+            content = ""
+            valid_ok = False
+            if 200 <= int(status) < 300:
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8", errors="replace"))
+                    choices = parsed.get("choices") if isinstance(parsed, dict) else None
+                    if isinstance(choices, list) and choices:
+                        msg = choices[0].get("message") if isinstance(choices[0], dict) else None
+                        if isinstance(msg, dict) and str(msg.get("content") or "").strip():
+                            content = str(msg.get("content"))
+                            valid_ok = True
+                except Exception as exc:
+                    _LOG.debug("Invalid OpenAI JSON response from %s: %s", ep.name, exc)
+
+            if valid_ok:
+                return {
+                    "ok": True,
+                    "provider": ep.name,
+                    "model": ep.model,
+                    "content": content,
+                    "attempts": attempts,
+                    "failovers": failovers,
+                    "skipped_cooldown": skipped_cooldown,
+                }
+
+            cd_until = now_ts + self.cooldown_sec
+            self._cooldown_until[ep.name] = cd_until
+            failovers += 1
+            self.failover_events.append({
+                "provider": ep.name,
+                "status": int(status),
+                "cooldown_until": cd_until,
+                "reason": "rate_limited" if int(status) == 429 else "upstream_error",
+            })
+
+        return {
+            "ok": False,
+            "provider": "none",
+            "model": "",
+            "content": "",
+            "attempts": attempts,
+            "failovers": failovers,
+            "skipped_cooldown": skipped_cooldown,
+            "error": "all_providers_exhausted",
+        }

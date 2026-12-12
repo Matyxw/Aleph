@@ -477,7 +477,10 @@ class ColdContextAdversarialReviewer:
 
         from aleph_core.security.aegis_shield import AegisShield
 
-        checks_run.extend(["silent_exceptions", "secret_leak_diff", "aegis_diff"])
+        checks_run.extend(["silent_exceptions", "secret_leak_diff", "aegis_diff", "ponytail_yagni"])
+        net_prod_added = 0
+        pass_stub_re = re.compile(r"^\s*class\s+[A-Za-z_][A-Za-z0-9_]*[^:]*:\s*\n\s+pass\s*(?:#.*)?$", re.MULTILINE)
+        has_pass_class = False
         for fname, st in per_file_stats.items():
             norm_f = fname.replace("\\", "/")
             is_test = ("test_" in Path(norm_f).name.lower()) or ("/tests/" in norm_f.lower()) or norm_f.lower().startswith("tests/")
@@ -488,6 +491,10 @@ class ColdContextAdversarialReviewer:
                     blocking.append(f"TEST_WEAKENING_DETECTED: skip decorator injected ({norm_f})")
                 if st["trivial_pass_added"] and st["removed_asserts"] > 0:
                     blocking.append(f"TEST_WEAKENING_DETECTED: test body trivialized ({norm_f})")
+            else:
+                prod_add = sum(1 for ln in st["added"] if ln.strip() and not ln.strip().startswith("#"))
+                prod_rem = sum(1 for ln in st["removed"] if ln.strip() and not ln.strip().startswith("#"))
+                net_prod_added += prod_add - prod_rem
 
             added_blob = "\n".join(st["added"])
             if added_blob:
@@ -496,10 +503,18 @@ class ColdContextAdversarialReviewer:
                 if redact_secrets_text(added_blob) != added_blob:
                     blocking.append(f"HARDCODED_SECRET_IN_DIFF: unredacted secret pattern in {norm_f or '<diff>'}")
                 if not is_test:
+                    if pass_stub_re.search(added_blob):
+                        has_pass_class = True
                     scan = AegisShield.scan_text(added_blob)
                     if not scan.safe:
                         rules = ",".join(f.rule_id for f in scan.findings[:3])
                         blocking.append(f"AEGIS_VIOLATION_IN_DIFF: {rules} in {norm_f or '<diff>'}")
+
+        if net_prod_added > 180 or has_pass_class:
+            advisory.append(
+                f"PONYTAIL_YAGNI_ADVISORY: net productive additions={net_prod_added} "
+                "— verify Ladder of Simplicity (reuse existing/stdlib before adding new abstractions)"
+            )
 
         if llm_judge_fn is not None:
             checks_run.append("llm_judge_isolated")
