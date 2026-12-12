@@ -433,7 +433,7 @@ def test_8_cli_e2e_render_healthz_and_global_invariants_under_3mb(tmp_path: Path
     skills_dir = Path.home() / ".gemini" / "config" / "skills"
     if skills_dir.is_dir():
         skill_names = sorted(d.name for d in skills_dir.iterdir() if d.is_dir() and (d / "SKILL.md").is_file())
-        assert len(skill_names) == 25
+        assert len(skill_names) == 26
         dup_dir = Path.home() / ".agents" / "skills"
         if dup_dir.is_dir():
             dup_names = {d.name for d in dup_dir.iterdir() if d.is_dir() and (d / "SKILL.md").is_file()}

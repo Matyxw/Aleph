@@ -442,7 +442,7 @@ class TestRonda14FrontierFusion(unittest.TestCase):
 
     def test_7_skills_catalog_defuddle_and_agent_browser_live(self):
         installed = sorted(d.name for d in SKILLS_DIR.iterdir() if d.is_dir())
-        self.assertEqual(len(installed), 25, f"Expected 25 skills, got {len(installed)}: {installed}")
+        self.assertEqual(len(installed), 26, f"Expected 26 skills, got {len(installed)}: {installed}")
         expected_7 = {"obsidian-markdown", "obsidian-bases", "json-canvas", "defuddle", "grill-me", "tdd", "diagnosing-bugs"}
         self.assertTrue(expected_7.issubset(set(installed)))
         for sname in installed:

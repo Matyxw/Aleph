@@ -170,8 +170,20 @@ def _load_candidate_rules(root_path: Path, prompt_lower: str = "", limit: int = 
         try:
             from aleph_core.memory.bitacora_fts import BitacoraFTSIndex
 
-            fts = BitacoraFTSIndex(db_path=os.path.join(rt_dir, "bitacora_fts.db"), repo_root=str(root_path))
-            fts.ensure_indexed(str(vault_file))
+            fts_db_p = os.path.join(rt_dir, "bitacora_fts.db")
+            inst_key = (fts_db_p, str(root_path))
+            fts = _EP_FTS_INSTANCES.get(inst_key)
+            if fts is None or not os.path.isfile(fts_db_p):
+                fts = BitacoraFTSIndex(db_path=fts_db_p, repo_root=str(root_path))
+                if len(_EP_FTS_INSTANCES) >= 16:
+                    _EP_FTS_INSTANCES.clear()
+                _EP_FTS_INSTANCES[inst_key] = fts
+            fts_sig = (_ep_file_sig(str(vault_file)), _ep_file_sig(fts.db_path))
+            fts_cache_key = f"fts:{fts.db_path}"
+            if _EP_DB_ROWS_CACHE.get(fts_cache_key) != (fts_sig, []):
+                fts.ensure_indexed(str(vault_file))
+                fts_sig = (_ep_file_sig(str(vault_file)), _ep_file_sig(fts.db_path))
+                _EP_DB_ROWS_CACHE[fts_cache_key] = (fts_sig, [])
             domain_hint = None
             if any(k in prompt_lower for k in ("rls", "supabase", "postgres", "sql")):
                 domain_hint = "postgresql"
@@ -212,28 +224,41 @@ def _load_candidate_rules(root_path: Path, prompt_lower: str = "", limit: int = 
 
     evo_db = Path(os.path.join(rt_dir, "session_evolution.db"))
     if evo_db.exists():
-        conn = None
-        try:
-            conn = sqlite3.connect(str(evo_db), timeout=1.0)
-            rows = conn.execute(
-                "SELECT rule_id, category, if_condition, then_action FROM algorithmic_rules "
-                "WHERE status = 'Activa' ORDER BY confidence DESC, hit_count DESC LIMIT 24"
-            ).fetchall()
-            for row in rows:
-                rid = str(row[0])
-                collected[rid] = {
-                    "rule_id": rid,
-                    "category": str(row[1]),
-                    "directive": _clean_word_truncate(str(row[3] or row[2]), 120),
-                }
-        except Exception as exc:
-            _LOG.debug("Skipping runtime evolution db recall: %s", exc)
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception as close_exc:
-                    _LOG.debug("Close sqlite error ignored: %s", close_exc)
+        evo_str = str(evo_db)
+        evo_sig = (_ep_file_sig(evo_str), _ep_file_sig(evo_str + "-wal"))
+        evo_key = f"evo:{evo_str}"
+        cached_evo = _EP_DB_ROWS_CACHE.get(evo_key)
+        if cached_evo is not None and cached_evo[0] == evo_sig:
+            for item_d in cached_evo[1]:
+                collected[str(item_d.get("rule_id", ""))] = dict(item_d)
+        else:
+            conn = None
+            evo_items: List[Dict[str, Any]] = []
+            try:
+                uri_evo = evo_db.resolve().as_uri() + "?mode=ro"
+                conn = sqlite3.connect(uri_evo, uri=True, timeout=1.0)
+                rows = conn.execute(
+                    "SELECT rule_id, category, if_condition, then_action FROM algorithmic_rules "
+                    "WHERE status = 'Activa' ORDER BY confidence DESC, hit_count DESC LIMIT 24"
+                ).fetchall()
+                for row in rows:
+                    rid = str(row[0])
+                    entry_d = {
+                        "rule_id": rid,
+                        "category": str(row[1]),
+                        "directive": _clean_word_truncate(str(row[3] or row[2]), 120),
+                    }
+                    evo_items.append(entry_d)
+                    collected[rid] = dict(entry_d)
+                _EP_DB_ROWS_CACHE[evo_key] = (evo_sig, evo_items)
+            except Exception as exc:
+                _LOG.debug("Skipping runtime evolution db recall: %s", exc)
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception as close_exc:
+                        _LOG.debug("Close sqlite error ignored: %s", close_exc)
     return list(collected.values())
 
 
@@ -316,47 +341,58 @@ def _recall_promoted_instincts(
     if not os.path.isfile(instincts_db):
         return []
 
-    conn: Optional[sqlite3.Connection] = None
-    try:
-        uri = Path(instincts_db).resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=0.5)
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            """
-            SELECT instinct_id, pattern_sig, domain, rule_text, confidence, confirmations
-            FROM instincts
-            WHERE status = 'promoted' AND confidence >= 0.80
-            """
-        ).fetchall()
-    except Exception:
-        return []
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+    sig = (_ep_file_sig(instincts_db), _ep_file_sig(instincts_db + "-wal"))
+    cache_key = f"inst:{instincts_db}"
+    cached_entry = _EP_DB_ROWS_CACHE.get(cache_key)
+    rows_dicts: List[Dict[str, Any]]
+    if cached_entry is not None and cached_entry[0] == sig:
+        rows_dicts = cached_entry[1]
+    else:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            uri = Path(instincts_db).resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT instinct_id, pattern_sig, domain, rule_text, confidence, confirmations
+                FROM instincts
+                WHERE status = 'promoted' AND confidence >= 0.80
+                """
+            ).fetchall()
+            rows_dicts = [dict(r) for r in rows]
+        except Exception:
+            return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if len(_EP_DB_ROWS_CACHE) >= 32:
+            _EP_DB_ROWS_CACHE.clear()
+        _EP_DB_ROWS_CACHE[cache_key] = (sig, rows_dicts)
 
-    if not rows:
+    if not rows_dicts:
         return []
 
     p_toks = set(prompt_tokens)
     scored: List[Tuple[float, float, Dict[str, Any]]] = []
-    for r in rows:
-        blob = f"{r['domain']} {r['pattern_sig']} {r['rule_text']}".lower().replace("_", " ").replace("-", " ")
+    for r in rows_dicts:
+        blob = f"{r.get('domain', '')} {r.get('pattern_sig', '')} {r.get('rule_text', '')}".lower().replace("_", " ").replace("-", " ")
         r_toks = set(_tokenize(blob))
         overlap = float(len(p_toks & r_toks)) if p_toks else 0.0
-        conf = float(r["confidence"])
+        conf = float(r.get("confidence", 0.80))
         scored.append((
             overlap,
             conf,
             {
-                "instinct_id": str(r["instinct_id"]),
-                "pattern_sig": str(r["pattern_sig"]),
-                "domain": str(r["domain"]),
-                "rule_text": str(r["rule_text"]),
+                "instinct_id": str(r.get("instinct_id", "")),
+                "pattern_sig": str(r.get("pattern_sig", "")),
+                "domain": str(r.get("domain", "")),
+                "rule_text": str(r.get("rule_text", "")),
                 "confidence": conf,
-                "confirmations": int(r["confirmations"]),
+                "confirmations": int(r.get("confirmations", 0)),
                 "overlap": int(overlap),
             },
         ))
@@ -365,6 +401,16 @@ def _recall_promoted_instincts(
 
 
 _COCHANGE_HEAD_CACHE: Dict[Tuple[str, str, str], List[Dict[str, Any]]] = {}
+_EP_DB_ROWS_CACHE: Dict[str, Tuple[Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]], List[Dict[str, Any]]]] = {}
+_EP_FTS_INSTANCES: Dict[Tuple[str, str], Any] = {}
+
+
+def _ep_file_sig(path: str) -> Optional[Tuple[int, int]]:
+    try:
+        st = os.stat(path)
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
 
 
 def _read_git_head_fast(root_path: Path) -> str:
@@ -396,36 +442,46 @@ def _recall_bitemporal_facts(
     if not os.path.isfile(db_path):
         return []
 
-    conn: Optional[sqlite3.Connection] = None
-    try:
-        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            """
-            SELECT fact_id, entity, relation, value_text, confidence
-            FROM temporal_facts
-            WHERE valid_until IS NULL
-            ORDER BY confidence DESC, valid_from DESC
-            LIMIT 40
-            """
-        ).fetchall()
-    except Exception:
-        return []
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+    sig = (_ep_file_sig(db_path), _ep_file_sig(db_path + "-wal"))
+    cache_key = f"facts:{db_path}"
+    cached_entry = _EP_DB_ROWS_CACHE.get(cache_key)
+    rows_dicts: List[Dict[str, Any]]
+    if cached_entry is not None and cached_entry[0] == sig:
+        rows_dicts = cached_entry[1]
+    else:
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                """
+                SELECT fact_id, entity, relation, value_text, confidence
+                FROM temporal_facts
+                WHERE valid_until IS NULL
+                ORDER BY confidence DESC, valid_from DESC
+                LIMIT 40
+                """
+            ).fetchall()
+            rows_dicts = [dict(r) for r in rows]
+        except Exception:
+            return []
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if len(_EP_DB_ROWS_CACHE) >= 32:
+            _EP_DB_ROWS_CACHE.clear()
+        _EP_DB_ROWS_CACHE[cache_key] = (sig, rows_dicts)
 
-    if not rows:
+    if not rows_dicts:
         return []
 
     p_toks = set(prompt_tokens)
     scored: List[Tuple[float, float, Dict[str, Any]]] = []
-    for r in rows:
-        rd = dict(r)
+    for rd in rows_dicts:
         blob = f"{rd.get('entity', '')} {rd.get('relation', '')} {rd.get('value_text', '')}".lower().replace("_", " ").replace("-", " ")
         r_toks = set(_tokenize(blob))
         overlap = float(len(p_toks & r_toks)) if p_toks else 0.0

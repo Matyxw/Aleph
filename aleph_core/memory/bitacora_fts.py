@@ -9,6 +9,7 @@ import re
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from aleph_core.config import get_runtime_dir
@@ -103,7 +104,12 @@ class BitacoraFTSIndex:
         self._lock = threading.RLock()
         self._init_schema()
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, readonly: bool = False) -> sqlite3.Connection:
+        if readonly and os.path.isfile(self.db_path):
+            uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            conn.execute("PRAGMA temp_store = MEMORY;")
+            return conn
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.execute("PRAGMA journal_mode = WAL;")
         conn.execute("PRAGMA synchronous = NORMAL;")
@@ -113,7 +119,7 @@ class BitacoraFTSIndex:
 
     def _init_schema(self) -> None:
         with self._lock:
-            conn = self._connect()
+            conn = self._connect(readonly=True)
             try:
                 tok = _detect_tokenizer(conn)
                 conn.executescript(
@@ -152,9 +158,9 @@ class BitacoraFTSIndex:
         size_str, mtime_str = str(st.st_size), str(st.st_mtime_ns)
 
         with self._lock:
-            conn = self._connect()
+            ro_conn = self._connect(readonly=True)
             try:
-                meta = dict(conn.execute("SELECT key, value FROM vault_meta").fetchall())
+                meta = dict(ro_conn.execute("SELECT key, value FROM vault_meta").fetchall())
                 existing_count = int(meta.get("rule_count") or 0)
                 if (
                     existing_count > 0
@@ -168,9 +174,17 @@ class BitacoraFTSIndex:
                         "vault_sha256": meta.get("vault_sha256", ""),
                         "duration_ms": round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
                     }
+            finally:
+                ro_conn.close()
 
-                raw_bytes = open(vpath, "rb").read()
-                sha = hashlib.sha256(raw_bytes).hexdigest()
+            with open(vpath, "rb") as vault_fh:
+                raw_bytes = vault_fh.read()
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+
+            conn = self._connect(readonly=False)
+            try:
+                meta = dict(conn.execute("SELECT key, value FROM vault_meta").fetchall())
+                existing_count = int(meta.get("rule_count") or 0)
                 if existing_count > 0 and meta.get("vault_sha256") == sha and meta.get("vault_path") == vpath:
                     conn.execute("BEGIN IMMEDIATE")
                     conn.execute("INSERT OR REPLACE INTO vault_meta(key, value) VALUES ('vault_mtime_ns', ?)", (mtime_str,))
@@ -228,7 +242,7 @@ class BitacoraFTSIndex:
         fetch_limit = max(k * 4, 12)
         hint_low = str(domain_hint or "").strip().lower()
         with self._lock:
-            conn = self._connect()
+            conn = self._connect(readonly=True)
             try:
                 rows: List[Tuple[Any, ...]] = []
                 try:

@@ -1898,6 +1898,101 @@ def cmd_forma(argv: Optional[List[str]] = None) -> int:
     return 0 if rep.get("ok") else 1
 
 
+def cmd_cockpit(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para El Aleph JARVIS Cockpit 3D WebGL (127.0.0.1)."""
+    import argparse
+    import threading
+    import webbrowser
+    from aleph_core.remote.jarvis_cockpit_api import MindGraphCompiler, create_cockpit_app
+    from aleph_core.security.immutable_boundary import compute_boundary_manifest
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph cockpit")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+    ps = sub.add_parser("serve")
+    ps.add_argument("--host", default="127.0.0.1")
+    ps.add_argument("--port", type=int, default=8780)
+    ps.add_argument("--open", action="store_true")
+    sub.add_parser("status")
+    pg = sub.add_parser("graph")
+    pg.add_argument("--as-of", dest="as_of", default=None)
+    ns = p.parse_args(raw_args)
+
+    repo_root = str(Path(__file__).resolve().parent)
+    if ns.subcmd == "status":
+        dist_idx = os.path.join(os.path.expanduser("~"), ".aleph", "cockpit", "dist", "index.html")
+        print(json.dumps({
+            "service": "el-aleph-jarvis-cockpit",
+            "layer0_sha256": compute_boundary_manifest(repo_root).get("root_sha256"),
+            "dist_ready": os.path.isfile(dist_idx),
+            "default_url": "http://127.0.0.1:8780",
+        }, indent=2, ensure_ascii=False))
+        return 0
+    if ns.subcmd == "graph":
+        print(json.dumps(MindGraphCompiler.build_unified_mind_graph(repo_root, as_of=ns.as_of), indent=2, ensure_ascii=False))
+        return 0
+
+    import uvicorn
+
+    if str(ns.host) not in ("127.0.0.1", "localhost", "::1"):
+        print(f"[WARN] Non-loopback cockpit bind requested ({ns.host}); prefer 127.0.0.1.", file=sys.stderr)
+    app = create_cockpit_app(repo_root)
+    if ns.open:
+        threading.Timer(1.2, lambda: webbrowser.open(f"http://{ns.host}:{ns.port}/")).start()
+    uvicorn.run(app, host=str(ns.host), port=int(ns.port), log_level="warning")
+    return 0
+
+
+def cmd_video(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para HyperFrames Studio (HTML/CSS/GSAP -> MP4)."""
+    import argparse
+    from aleph_core.remote.jarvis_cockpit_api import HyperFramesStudioBridge, detect_hyperframes_backend
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph video")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+    sub.add_parser("status")
+    pr = sub.add_parser("render")
+    pr.add_argument("--dir", dest="proj_dir", required=True)
+    pr.add_argument("--out", dest="out_mp4", required=True)
+    ns = p.parse_args(raw_args)
+
+    if ns.subcmd == "status":
+        print(json.dumps(detect_hyperframes_backend(), indent=2, ensure_ascii=False))
+        return 0
+    rep = HyperFramesStudioBridge.render_html_video(ns.proj_dir, ns.out_mp4)
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0 if rep.get("ok") else 1
+
+
+def cmd_voice(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin para Voz/LiveKit Gemini 4 Live y canales JARVIS."""
+    import argparse
+    from aleph_core.remote.jarvis_cockpit_api import (
+        HumanApprovalGate,
+        OmniChannelJarvisBridge,
+        SwarmOrchestratorHub,
+    )
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph voice")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+    sub.add_parser("status")
+    pc = sub.add_parser("command")
+    pc.add_argument("text")
+    ns = p.parse_args(raw_args)
+
+    if ns.subcmd == "status":
+        print(json.dumps(OmniChannelJarvisBridge.detect_voice_and_channels_status(), indent=2, ensure_ascii=False))
+        return 0
+    repo_root = str(Path(__file__).resolve().parent)
+    hub = SwarmOrchestratorHub()
+    gate = HumanApprovalGate(hub=hub)
+    rep = OmniChannelJarvisBridge.route_voice_command(ns.text, repo_root, gate, hub)
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0 if rep.get("ok") else 1
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "benchmark"
     if cmd == "seal-sync":
@@ -2032,6 +2127,12 @@ if __name__ == "__main__":
         sys.exit(cmd_reach())
     elif cmd == "forma":
         sys.exit(cmd_forma())
+    elif cmd == "cockpit":
+        sys.exit(cmd_cockpit())
+    elif cmd == "video":
+        sys.exit(cmd_video())
+    elif cmd == "voice":
+        sys.exit(cmd_voice())
     else:
         active_cmds = (
             "seal-sync, bitacora-status, bitacora-search, bitacora-enforce, bitacora-learn, "
@@ -2040,7 +2141,7 @@ if __name__ == "__main__":
             "cleanliness, ab-eval, visual-audit, studio-status, fetch-hdri, encode-scroll, "
             "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch, harness2, rlm, "
             "instinct, heartbeat, export-rl, lsp, llm-backends, cloud, rewind, sandbox, autonomic, "
-            "skills-audit, reach, forma"
+            "skills-audit, reach, forma, cockpit, video, voice"
         )
         print(f"[ERROR] Unknown subcommand '{cmd}'. Active commands: {active_cmds}", file=sys.stderr)
         sys.exit(2)
