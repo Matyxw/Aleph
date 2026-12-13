@@ -157,11 +157,11 @@ def test_6_no_silent_excepts_in_target_modules_layer0_zero_diff_and_global_invar
     assert compute_boundary_manifest(REPO)["root_sha256"] == "8ff459d878beb291c81beeb71759995cc1401b6b8b4c52a609d60b09b0909a4e"
     assert subprocess.check_output(["git", "diff", "--name-only", "--", *IMMUTABLE_LAYER0_RELPATHS], cwd=REPO, text=True).strip() == ""
     tr = [p for p in subprocess.check_output(["git", "ls-files"], cwd=REPO, text=True).splitlines() if p]
-    assert sum(os.path.getsize(os.path.join(REPO, p)) for p in tr if os.path.isfile(os.path.join(REPO, p))) < 2_920_000
+    assert sum(os.path.getsize(os.path.join(REPO, p)) for p in tr if os.path.isfile(os.path.join(REPO, p))) < 2_965_000
     pr = "import json,sys;from aleph_core.engine import AlephUniversalMCPServer as S;from aleph_core.remote.mcp_asgi import REMOTE_SOVEREIGN_SCOPES as R;print(json.dumps({'pw':'playwright' in sys.modules,'np':'numpy' in sys.modules,'sov':len(S().handle_jsonrpc_request({'jsonrpc':'2.0','id':1,'method':'tools/list','params':{'profile':'sovereign'}})['result']['tools']),'rem':len(R)}))"
     assert json.loads(subprocess.check_output([sys.executable, "-B", "-c", pr], cwd=REPO, text=True)) == {"pw": False, "np": False, "sov": 12, "rem": 8}
     s1 = {d.name for d in (Path.home() / ".gemini" / "config" / "skills").iterdir() if d.is_dir() and (d / "SKILL.md").is_file()}
     ag = Path.home() / ".agents" / "skills"
-    assert len(s1) == 26 and len(s1 & ({d.name for d in ag.iterdir() if d.is_dir() and (d / "SKILL.md").is_file()} if ag.is_dir() else set())) == 0
+    assert len(s1) == 27 and len(s1 & ({d.name for d in ag.iterdir() if d.is_dir() and (d / "SKILL.md").is_file()} if ag.is_dir() else set())) == 0
     rmcp = (Path.home() / ".gemini" / "config" / "mcp_config.json").read_bytes()
     assert not rmcp.startswith(b"\xef\xbb\xbf") and len(json.loads(rmcp.decode("utf-8")).get("mcpServers", {})) == 5

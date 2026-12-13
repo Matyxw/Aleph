@@ -17,6 +17,10 @@ import sqlite3
 import sys
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 
 from aleph_core.omniscient import get_omniscient_dir
 
@@ -707,6 +711,158 @@ def check_supply_chain_hygiene(extra_site_dirs: Sequence[str] = (), extra_pth_di
     return {"clean": (not bad_m and not sus_pth and not bad_d), "loaded_forbidden": bad_m, "suspect_pth_files": sus_pth, "suspicious_pth": sus_pth, "forbidden_dists": bad_d}
 
 
+def _slugify_id(raw: str, max_len: int = 48) -> str:
+    val = re.sub(r"[^a-z0-9_-]+", "_", str(raw or "").lower()).strip("_-")
+    return (val[:max_len].strip("_-")) or "topic"
+
+
+class MultiSourcePrimaryDiscoverer:
+    """Buscador multi-fuente gratuito ($0 API keys): arXiv + GitHub + Wikipedia."""
+
+    USER_AGENT = "ElAleph-Omniscient/33.0 (research; +https://github.com/Matyxw/Aleph)"
+
+    def __init__(
+        self,
+        arxiv_endpoint: str = "https://export.arxiv.org/api/query",
+        github_endpoint: str = "https://api.github.com/search/repositories",
+        wikipedia_endpoint: str = "https://en.wikipedia.org/w/api.php",
+        timeout_sec: float = 12.0,
+        allow_local_for_test: bool = False,
+    ) -> None:
+        self.arxiv_endpoint = str(arxiv_endpoint).strip()
+        self.github_endpoint = str(github_endpoint).strip()
+        self.wikipedia_endpoint = str(wikipedia_endpoint).strip()
+        self.timeout_sec = max(1.0, float(timeout_sec))
+        self.allow_local_for_test = bool(allow_local_for_test)
+
+    def _http_get(self, url: str, headers: Optional[Dict[str, str]] = None) -> str:
+        from aleph_core.security.supply_chain_and_reach import _is_safe_public_url
+
+        if not _is_safe_public_url(url, allow_local_for_test=self.allow_local_for_test):
+            raise PermissionError(f"SSRF_BLOCKED: {url}")
+        hdrs = {"User-Agent": self.USER_AGENT, "Accept": "application/json, application/atom+xml, text/xml;q=0.9"}
+        if headers:
+            hdrs.update(headers)
+        req = urllib.request.Request(url, headers=hdrs)
+        with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            return resp.read(1_048_576).decode("utf-8", errors="replace")
+
+    def discover_arxiv(self, query: str, max_results: int = 4) -> List[Dict[str, Any]]:
+        q = urllib.parse.quote_plus(" ".join(str(query or "").split())[:180])
+        sep = "&" if "?" in self.arxiv_endpoint else "?"
+        url = f"{self.arxiv_endpoint}{sep}search_query=all:{q}&start=0&max_results={max(1, int(max_results))}&sortBy=relevance"
+        try:
+            xml_txt = self._http_get(url)
+            root = ET.fromstring(xml_txt)
+        except PermissionError:
+            raise
+        except Exception as exc:
+            _LOG.debug("arXiv discovery degraded cleanly: %s", exc)
+            return []
+        out: List[Dict[str, Any]] = []
+        for entry in root.iter():
+            if not str(entry.tag).endswith("entry"):
+                continue
+            vals: Dict[str, str] = {}
+            for ch in entry:
+                tag = str(ch.tag).split("}", 1)[-1]
+                if ch.text and tag in ("id", "title", "summary", "published"):
+                    vals[tag] = " ".join(ch.text.split())
+            link_u = vals.get("id", "")
+            if not link_u:
+                continue
+            out.append({
+                "url": link_u,
+                "title": vals.get("title", link_u),
+                "source_channel": "arxiv",
+                "hint_tier": 1,
+                "published_ts": vals.get("published", ""),
+                "summary": vals.get("summary", ""),
+            })
+        return out[: max(1, int(max_results))]
+
+    def discover_github(self, query: str, max_results: int = 4) -> List[Dict[str, Any]]:
+        q = urllib.parse.quote_plus(" ".join(str(query or "").split())[:160])
+        sep = "&" if "?" in self.github_endpoint else "?"
+        url = f"{self.github_endpoint}{sep}q={q}&sort=stars&order=desc&per_page={max(1, int(max_results))}"
+        hdrs: Dict[str, str] = {}
+        tok = (os.environ.get("GITHUB_TOKEN") or "").strip()
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        try:
+            data = json.loads(self._http_get(url, headers=hdrs))
+        except PermissionError:
+            raise
+        except Exception as exc:
+            _LOG.debug("GitHub discovery degraded cleanly: %s", exc)
+            return []
+        items = data.get("items") if isinstance(data, dict) else []
+        out: List[Dict[str, Any]] = []
+        for it in (items if isinstance(items, list) else []):
+            if not isinstance(it, dict) or not it.get("html_url"):
+                continue
+            stars = int(it.get("stargazers_count") or 0)
+            out.append({
+                "url": str(it["html_url"]),
+                "title": str(it.get("full_name") or it["html_url"]),
+                "source_channel": "github",
+                "hint_tier": 1 if stars >= 500 else 2,
+                "published_ts": str(it.get("updated_at") or ""),
+                "summary": f"Stars={stars}. " + str(it.get("description") or ""),
+            })
+        return out[: max(1, int(max_results))]
+
+    def discover_wikipedia(self, query: str, max_results: int = 3) -> List[Dict[str, Any]]:
+        q = urllib.parse.quote_plus(" ".join(str(query or "").split())[:140])
+        sep = "&" if "?" in self.wikipedia_endpoint else "?"
+        url = f"{self.wikipedia_endpoint}{sep}action=query&list=search&srsearch={q}&srlimit={max(1, int(max_results))}&format=json"
+        try:
+            data = json.loads(self._http_get(url))
+        except PermissionError:
+            raise
+        except Exception as exc:
+            _LOG.debug("Wikipedia discovery degraded cleanly: %s", exc)
+            return []
+        rows = ((data.get("query") or {}).get("search") or []) if isinstance(data, dict) else []
+        out: List[Dict[str, Any]] = []
+        for r in (rows if isinstance(rows, list) else []):
+            if not isinstance(r, dict) or not r.get("title"):
+                continue
+            title = str(r["title"])
+            page_u = str(r.get("url") or f"https://en.wikipedia.org/wiki/{urllib.parse.quote(title.replace(' ', '_'))}")
+            snip = re.sub(r"<[^>]+>", "", str(r.get("snippet") or ""))
+            out.append({
+                "url": page_u,
+                "title": title,
+                "source_channel": "wikipedia",
+                "hint_tier": 2,
+                "published_ts": str(r.get("timestamp") or ""),
+                "summary": " ".join(snip.split()),
+            })
+        return out[: max(1, int(max_results))]
+
+    def discover_all(self, query: str, max_per_channel: int = 3, seen_urls: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+        from aleph_core.security.supply_chain_and_reach import _is_safe_public_url
+
+        seen = {str(u).strip().rstrip("/") for u in (seen_urls or ())}
+        combined = [
+            *self.discover_arxiv(query, max_results=max_per_channel),
+            *self.discover_github(query, max_results=max_per_channel),
+            *self.discover_wikipedia(query, max_results=max_per_channel),
+        ]
+        out: List[Dict[str, Any]] = []
+        for item in combined:
+            norm_u = str(item.get("url") or "").strip().rstrip("/")
+            if not norm_u or norm_u in seen:
+                continue
+            if not _is_safe_public_url(norm_u, allow_local_for_test=self.allow_local_for_test):
+                continue
+            seen.add(norm_u)
+            out.append(item)
+        out.sort(key=lambda c: (int(c.get("hint_tier", 2)), str(c.get("source_channel", ""))))
+        return out
+
+
 class OmniscientCampaignRunner:
     def __init__(self, repo_root: str, packs_root: Optional[str] = None) -> None:
         self.repo_root = os.path.abspath(repo_root)
@@ -765,6 +921,233 @@ class OmniscientCampaignRunner:
             )
             wiki_synced, wiki_slug = True, str(wiki_res.get("slug", ""))
         return {"ok": True, "pack_dir": pdir, "db_path": dbp, "wiki_synced": wiki_synced, "wiki_slug": wiki_slug, **man}
+
+    def run_research_campaign(
+        self,
+        topic: str,
+        domain_slug: Optional[str] = None,
+        subtopics: Optional[Sequence[str]] = None,
+        max_rings: int = 3,
+        max_urls_per_ring: int = 6,
+        min_rings: int = 2,
+        eps_delta_i: float = 0.06,
+        sync_wiki: bool = True,
+        resume: bool = True,
+        allow_local_for_test: bool = False,
+        discoverer: Optional[MultiSourcePrimaryDiscoverer] = None,
+    ) -> Dict[str, Any]:
+        from aleph_core.security.supply_chain_and_reach import AgentReachBridge, _neutralize_untrusted_text
+        from aleph_core.state.event_log import redact_secrets_text
+
+        slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(domain_slug or _slugify_id(topic, 48)).strip()).strip("_-") or "campaign"
+        pdir = os.path.join(self.packs_root, slug)
+        rdir, ddir = os.path.join(pdir, "raw_sources"), os.path.join(pdir, "dossiers")
+        os.makedirs(rdir, exist_ok=True)
+        os.makedirs(ddir, exist_ok=True)
+        state_p = os.path.join(pdir, "campaign_state.json")
+
+        if subtopics:
+            legs = [(_slugify_id(st, 36), " ".join(str(st).split())) for st in list(subtopics)[:6] if str(st).strip()]
+        else:
+            legs = [
+                ("fundamentals_mechanisms", f"{topic} theory mechanisms formal principles"),
+                ("state_of_art_benchmarks", f"{topic} benchmark evaluation failure modes"),
+                ("tools_implementations", f"{topic} open source implementation architecture"),
+            ]
+        if not legs:
+            legs = [("core_domain", str(topic))]
+
+        state: Dict[str, Any] = {"topic": topic, "domain_slug": slug, "completed_legs": [], "seen_urls": [], "docs_meta": [], "legs_info": {}}
+        resumed = False
+        if resume and os.path.isfile(state_p):
+            try:
+                loaded = json.loads(Path(state_p).read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and loaded.get("domain_slug") == slug:
+                    state.update(loaded)
+                    resumed = True
+            except Exception as exc:
+                _LOG.debug("Campaign state reset cleanly: %s", exc)
+
+        def _save_state() -> None:
+            tmp = f"{state_p}.{os.getpid()}.tmp"
+            Path(tmp).write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, state_p)
+
+        disc = discoverer or MultiSourcePrimaryDiscoverer(allow_local_for_test=allow_local_for_test)
+        seen_set = {str(u).strip().rstrip("/") for u in (state.get("seen_urls") or [])}
+        per_ch = max(1, int(max_urls_per_ring) // 2)
+        dossier_paths: List[str] = []
+
+        for leg_slug, leg_obj in legs:
+            dp = os.path.join(ddir, f"{leg_slug}.md")
+            dossier_paths.append(dp)
+            if leg_slug in (state.get("completed_legs") or []) and os.path.isfile(dp):
+                continue
+            leg_docs: List[SourceDocument] = []
+            leg_entries: List[Dict[str, Any]] = []
+            ring_hist: List[Dict[str, Any]] = []
+            prev_n_eff, prev_delta_i, prev_mass = 0.0, 1.0, 1.0
+            stop_reason = "MAX_RINGS_REACHED"
+
+            for ring_idx in range(1, max(1, int(max_rings)) + 1):
+                if ring_idx == 1:
+                    rq = leg_obj
+                elif ring_idx == 2:
+                    rq = f"{leg_obj} counterexamples limitations pitfalls"
+                else:
+                    rq = f"{leg_obj} formal specification production postmortem 2025 2026"
+                cands = disc.discover_all(rq, max_per_channel=per_ch, seen_urls=seen_set)[: max(1, int(max_urls_per_ring))]
+                for cand in cands:
+                    u = str(cand.get("url") or "").strip()
+                    norm_u = u.rstrip("/")
+                    if not norm_u or norm_u in seen_set:
+                        continue
+                    seen_set.add(norm_u)
+                    raw_md = ""
+                    try:
+                        fetched = AgentReachBridge.fetch_safe_intel(u, timeout_sec=10.0, allow_local_for_test=allow_local_for_test)
+                        raw_md = str(fetched.get("markdown") or "")
+                    except Exception as exc:
+                        _LOG.debug("Fetch fallback to channel abstract (%s): %s", u, exc)
+                    title = str(cand.get("title") or u)
+                    summ = str(cand.get("summary") or "")
+                    if len(raw_md.split()) < 25 and summ:
+                        raw_md = f"# {title}\n\n- Source: {u}\n- Channel: {cand.get('source_channel', 'web')}\n- Published: {cand.get('published_ts', '')}\n\n{summ}\n\n{raw_md}"
+                    clean_md, flagged, _ = _neutralize_untrusted_text(redact_secrets_text(raw_md))
+                    if not clean_md.strip():
+                        continue
+                    sha = hashlib.sha256(clean_md.encode("utf-8")).hexdigest()
+                    hint_t = int(cand.get("hint_tier") or 2)
+                    doc = SourceDocument(
+                        f"{leg_slug}_{len(state['docs_meta'])}_{sha[:8]}",
+                        u,
+                        clean_md,
+                        is_official_spec=(hint_t == 1),
+                        has_tables_or_code=("```" in clean_md or "|" in clean_md or cand.get("source_channel") in ("arxiv", "github")),
+                    )
+                    tier = classify_provenance_tier(doc)
+                    leg_docs.append(doc)
+                    meta_e = {"doc_id": doc.doc_id, "leg": leg_slug, "url": u, "title": title, "channel": cand.get("source_channel", "web"), "tier": tier, "sha256": sha, "aegis_flagged": flagged, "snippet": " ".join(clean_md.split())[:160]}
+                    leg_entries.append({**meta_e, "markdown": clean_md})
+                    state["docs_meta"].append(meta_e)
+                    Path(os.path.join(rdir, f"{sha}.json")).write_text(json.dumps({"url": u, "title": title, "sha256": sha, "tier": tier, "markdown": clean_md}, ensure_ascii=False), encoding="utf-8")
+
+                n_eff_now = compute_effective_independent_sources(leg_docs)
+                d_neff = max(0.0, n_eff_now - prev_n_eff)
+                toks_pool = [t for d in leg_docs for t in _toks(d.text)[:120]]
+                freq: Dict[str, int] = {}
+                for tk in toks_pool:
+                    freq[tk] = freq.get(tk, 0) + 1
+                f1 = sum(1 for v in freq.values() if v == 1)
+                f2 = sum(1 for v in freq.values() if v == 2)
+                obs = RingObservation(
+                    ring=ring_idx, n_eff=n_eff_now, delta_n_eff=d_neff, f1=f1, f2=f2,
+                    observed_species=max(1, len(freq)), total_mentions=max(1, len(toks_pool)),
+                    tokens_spent=max(12000, 12000 * ring_idx), new_entities=float(min(4, len(cands))),
+                    prev_total_mass=max(1.0, prev_mass),
+                )
+                di = compute_delta_i(obs)
+                verd = evaluate_saturation(obs, prev_delta_i=prev_delta_i, floor_passed=(n_eff_now >= 1.0), min_rings=min_rings, max_rings=max_rings, eps_delta_i=eps_delta_i)
+                ring_hist.append({"ring": ring_idx, "query": rq, "sources": len(leg_docs), "n_eff": round(n_eff_now, 4), "delta_i": di, "saturated": verd.saturated, "reason": verd.reason})
+                prev_n_eff, prev_delta_i, prev_mass = n_eff_now, di, max(1.0, prev_mass + d_neff + float(len(cands)))
+                state["seen_urls"] = sorted(seen_set)
+                _save_state()
+                if verd.saturated:
+                    stop_reason = verd.reason
+                    break
+
+            t_counts = {1: 0, 2: 0, 3: 0, 4: 0}
+            for e in leg_entries:
+                t_counts[int(e["tier"])] = t_counts.get(int(e["tier"]), 0) + 1
+            d_lines = [
+                f"# Dossier: {leg_slug}", "", f"- Objective: {leg_obj}",
+                f"- Stop reason: {stop_reason} (rings={len(ring_hist)})",
+                f"- N_eff: {round(prev_n_eff, 4)} | Tiers: {t_counts}", "", "## Sources & Full Extracted Knowledge", "",
+            ]
+            for e in leg_entries:
+                d_lines.extend([f"### `{e['doc_id']}` (Tier {e['tier']}, {e['channel']}, sha256={e['sha256'][:12]})", f"URL: {e['url']}", "", str(e["markdown"])[:4000], ""])
+            Path(dp).write_text("\n".join(d_lines), encoding="utf-8")
+            state["completed_legs"].append(leg_slug)
+            state["legs_info"][leg_slug] = {"objective": leg_obj, "sources": len(leg_entries), "n_eff": round(prev_n_eff, 4), "tier1_count": t_counts[1], "stop_reason": stop_reason, "rings": ring_hist}
+            _save_state()
+
+        # Reconstruye pack unificado desde todas las fuentes y dossiers acumulados
+        all_docs: List[SourceDocument] = []
+        fts_rows: List[Tuple[str, str, int, str]] = []
+        leg_terms: Dict[str, set] = {}
+        for me in (state.get("docs_meta") or []):
+            r_path = os.path.join(rdir, f"{me['sha256']}.json")
+            if not os.path.isfile(r_path):
+                continue
+            rdata = json.loads(Path(r_path).read_text(encoding="utf-8"))
+            txt = str(rdata.get("markdown") or "")
+            all_docs.append(SourceDocument(str(me["doc_id"]), str(me["url"]), txt, is_official_spec=(int(me["tier"]) == 1), has_tables_or_code=("```" in txt or "|" in txt)))
+            fts_rows.append((str(me["doc_id"]), str(me["url"]), int(me["tier"]), txt))
+            leg_terms.setdefault(str(me["leg"]), set()).update(_toks(txt)[:60])
+        for dp in dossier_paths:
+            if os.path.isfile(dp):
+                dtxt = Path(dp).read_text(encoding="utf-8")
+                fts_rows.append((f"dossier_{Path(dp).stem}", dp, 1, dtxt))
+
+        term_legs: Dict[str, int] = {}
+        for ts in leg_terms.values():
+            for t in ts:
+                term_legs[t] = term_legs.get(t, 0) + 1
+        bridges = sorted(t for t, cnt in term_legs.items() if cnt >= 2)[:12]
+        m_lines = [f"# Synthesis Matrix: {topic}", "", f"- Bridge concepts: {', '.join(bridges)}", "", "| Leg | Sources | N_eff | Tier1 | Stop Reason |", "| --- | ---: | ---: | ---: | --- |"]
+        for lslug, lobj in legs:
+            li = state["legs_info"].get(lslug, {})
+            m_lines.append(f"| {lslug} | {li.get('sources', 0)} | {li.get('n_eff', 0.0)} | {li.get('tier1_count', 0)} | {li.get('stop_reason', '')} |")
+        mat_p = os.path.join(pdir, "synthesis_matrix.md")
+        Path(mat_p).write_text("\n".join(m_lines) + "\n", encoding="utf-8")
+
+        total_n_eff = compute_effective_independent_sources(all_docs)
+        dbp = os.path.join(pdir, "index.sqlite")
+        con = sqlite3.connect(dbp, timeout=5.0)
+        try:
+            con.execute("CREATE VIRTUAL TABLE IF NOT EXISTS pack_fts USING fts5(doc_id UNINDEXED, url, tier UNINDEXED, body)")
+            con.execute("DELETE FROM pack_fts")
+            if fts_rows:
+                con.executemany("INSERT INTO pack_fts(doc_id, url, tier, body) VALUES (?, ?, ?, ?)", fts_rows)
+            con.commit()
+        finally:
+            con.close()
+        ro_info = finalize_sqlite_for_readonly(dbp)
+        Path(os.path.join(pdir, "claim_graph.jsonl")).write_text("\n".join(json.dumps({"doc_id": me["doc_id"], "url": me["url"], "tier": me["tier"], "leg": me["leg"]}) for me in (state.get("docs_meta") or [])), encoding="utf-8")
+        man = {"domain_slug": slug, "topic": topic, "sources_count": len(all_docs), "n_eff": total_n_eff, "legs_completed": list(state.get("completed_legs") or []), "sqlite": ro_info, "updated_utc": datetime.now(timezone.utc).isoformat()}
+        Path(os.path.join(pdir, "manifest.json")).write_text(json.dumps(man, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        wiki_synced, wiki_slug = False, ""
+        if sync_wiki:
+            from aleph_core.memory.llm_wiki import CompiledLLMWiki
+
+            wiki = CompiledLLMWiki(os.path.join(pdir, "wiki"))
+            wiki.init_vault(os.path.join(pdir, "wiki"))
+            w_res = wiki.ingest_source(
+                source_path=mat_p,
+                title=f"Domain Pack {slug}",
+                summary=f"Omniscient autopilot pack for {topic} ({len(all_docs)} sources, N_eff={total_n_eff}).",
+                kind="concepts",
+                tags=["omniscient", "domain-pack", slug],
+            )
+            wiki_synced, wiki_slug = True, str(w_res.get("slug", ""))
+
+        return {
+            "ok": True,
+            "domain_slug": slug,
+            "topic": topic,
+            "pack_dir": pdir,
+            "db_path": dbp,
+            "legs_completed": list(state.get("completed_legs") or []),
+            "total_sources": len(all_docs),
+            "total_n_eff": total_n_eff,
+            "dossiers": [p for p in dossier_paths if os.path.isfile(p)],
+            "synthesis_matrix_path": mat_p,
+            "wiki_synced": wiki_synced,
+            "wiki_slug": wiki_slug,
+            "sqlite": ro_info,
+            "resumed": resumed,
+        }
 
     def query_domain_pack(self, domain_slug: str, query: str, limit: int = 5) -> List[Dict[str, Any]]:
         slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(domain_slug).strip()).strip("-") or "pack"

@@ -1014,11 +1014,11 @@ class AlephUniversalMCPServer:
         },
         {
             "name": "aleph_discover_or_invoke",
-            "description": "JIT Soberana: discover (BM25), describe, invoke, visual_audit (Chromium), omniscient_status u omniscient_query_pack.",
+            "description": "JIT Soberana: discover, describe, invoke, visual_audit u omniscient_status/query_pack/research.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["discover", "describe", "invoke", "visual_audit", "omniscient_status", "omniscient_query_pack"], "default": "discover"},
+                    "action": {"type": "string", "enum": ["discover", "describe", "invoke", "visual_audit", "omniscient_status", "omniscient_query_pack", "omniscient_research"], "default": "discover"},
                     "query": {"type": "string", "description": "Consulta discover u omniscient."},
                     "target_tool": {"type": "string", "description": "Tool para describe/invoke."},
                     "domain_slug": {"type": "string", "description": "Pack Omniscient."},
@@ -1777,6 +1777,35 @@ class AlephUniversalMCPServer:
                     from aleph_core.router.executive_preflight import _recall_omniscient_domain_packs
                     hits = _recall_omniscient_domain_packs(query, packs_root=pdir, limit=lim)
                 return {"ok": True, "action": "omniscient_query_pack", "query": query, "domain_slug": slug, "hits": hits, "hits_count": len(hits)}
+            elif action == "omniscient_research":
+                from pathlib import Path as _Path
+                from aleph_core.omniscient.research_security import OmniscientCampaignRunner
+                ra = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+                topic = str(args.get("query") or ra.get("topic") or ra.get("query") or "").strip()
+                if not topic:
+                    return {"ok": False, "action": "omniscient_research", "error": "query/topic is required"}
+                slug = str(args.get("domain_slug") or ra.get("domain_slug") or "").strip() or None
+                subtopics = ra.get("subtopics") if isinstance(ra.get("subtopics"), list) else None
+                try:
+                    max_rings = max(1, min(5, int(ra.get("max_rings", 2))))
+                except (TypeError, ValueError):
+                    max_rings = 2
+                try:
+                    max_urls = max(1, min(12, int(ra.get("max_urls_per_ring", 4))))
+                except (TypeError, ValueError):
+                    max_urls = 4
+                pdir = os.environ.get("ALEPH_OMNISCIENT_PACKS_DIR", "").strip() or None
+                rroot = str(getattr(self, "repo_root", None) or _Path(__file__).resolve().parent.parent)
+                res = OmniscientCampaignRunner(rroot, packs_root=pdir).run_research_campaign(
+                    topic=topic,
+                    domain_slug=slug,
+                    subtopics=subtopics,
+                    max_rings=max_rings,
+                    max_urls_per_ring=max_urls,
+                    sync_wiki=bool(ra.get("sync_wiki", True)),
+                    resume=bool(ra.get("resume", True)),
+                )
+                return {"ok": True, "action": "omniscient_research", "result": res}
             elif action == "discover":
                 q = str(args.get("query", "")).strip()
                 try:

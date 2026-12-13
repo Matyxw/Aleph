@@ -73,7 +73,7 @@ def _build_sovereign_skill_md() -> str:
         "## 2. Motores Especializados bajo Demanda (`aleph_discover_or_invoke`) & CLI\n"
         "- **UI/UX & Auditoría Visual:** `aleph_visual_browser_audit` (`aleph_discover_or_invoke(action=\"invoke\", tool_name=\"aleph_visual_browser_audit\", ...)` + CLI `aleph_cli.py visual-audit`)\n"
         "- **Auditoría Pre-Commit Z3:** `aleph_git_sovereign_gate_audit`\n"
-        "- **Análisis Políglota, Repo/Co-cambio y Omniscient:** comandos CLI `lsp`, `omniscient`, `cloud`, `rewind`, `wiki`, `bead`.\n"
+        "- **Análisis Políglota, Piloto Omniscient y CLI:** comandos `lsp`, `omniscient research \"<tema>\"` (+ skill `omniscient-deep-mastery`), `cloud`, `rewind`, `wiki`, `bead`.\n"
     )
 
 
@@ -2059,6 +2059,14 @@ def cmd_omniscient(argv: Optional[List[str]] = None) -> int:
     pq = sub.add_parser("pack-query")
     pq.add_argument("domain_slug")
     pq.add_argument("query")
+    pr = sub.add_parser("research")
+    pr.add_argument("topic")
+    pr.add_argument("--slug", dest="domain_slug", default=None)
+    pr.add_argument("--subtopics", default=None)
+    pr.add_argument("--max-rings", type=int, default=3)
+    pr.add_argument("--max-urls-per-ring", type=int, default=6)
+    pr.add_argument("--no-wiki", action="store_true")
+    pr.add_argument("--no-resume", action="store_true")
     ns = p.parse_args(raw_args)
     repo_root = str(Path(__file__).resolve().parent)
     omn_dir = get_omniscient_dir()
@@ -2087,6 +2095,19 @@ def cmd_omniscient(argv: Optional[List[str]] = None) -> int:
         rows = OmniscientCampaignRunner(repo_root).query_domain_pack(ns.domain_slug, ns.query)
         print(json.dumps({"domain_slug": ns.domain_slug, "hits": rows}, indent=2, ensure_ascii=False))
         return 0
+    if ns.subcmd == "research":
+        subs = [s.strip() for s in str(ns.subtopics).split(",") if s.strip()] if ns.subtopics else None
+        res = OmniscientCampaignRunner(repo_root).run_research_campaign(
+            topic=ns.topic,
+            domain_slug=ns.domain_slug,
+            subtopics=subs,
+            max_rings=ns.max_rings,
+            max_urls_per_ring=ns.max_urls_per_ring,
+            sync_wiki=not ns.no_wiki,
+            resume=not ns.no_resume,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if (res.get("ok") and int(res.get("total_sources") or 0) >= 1) else 1
 
     packs_dir = os.path.join(omn_dir, "packs")
     packs = sorted(d.name for d in Path(packs_dir).iterdir() if d.is_dir()) if os.path.isdir(packs_dir) else []

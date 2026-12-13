@@ -438,6 +438,6 @@ def test_8_cockpit_api_cli_autonomic_hygiene_supply_chain_and_repo_strictly_unde
     assert (tracked_bytes + untracked_r21) < 3_000_000
     assert len(REMOTE_SOVEREIGN_SCOPES) == 8
     skills_dir = os.path.join(str(Path.home()), ".gemini", "config", "skills")
-    assert sum(1 for d in os.scandir(skills_dir) if d.is_dir() and os.path.isfile(os.path.join(d.path, "SKILL.md"))) == 26
+    assert sum(1 for d in os.scandir(skills_dir) if d.is_dir() and os.path.isfile(os.path.join(d.path, "SKILL.md"))) == 27
     df_txt = Path(os.path.join(repo_s, "Dockerfile.mcp")).read_text(encoding="utf-8")
     assert "--read-only" in df_txt or 'ALEPH_RUNTIME_DIR="/tmp/aleph_runtime"' in df_txt

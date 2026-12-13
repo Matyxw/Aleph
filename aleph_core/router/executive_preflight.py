@@ -66,6 +66,12 @@ _HYPER_SPEED_RE = re.compile(
     r"low\s+latency|sub-ms|high\s+density|alta\s+densidad|tabla\s+masiva|monitoring)\b",
     re.IGNORECASE,
 )
+_OMNISCIENT_INTENT_RE = re.compile(
+    r"(?:experto\s+mundial|volvete\s+experto|domina(?:r)?\s+(?:a\s+fondo|el\s+dominio)?|"
+    r"investiga(?:r)?\s+a\s+fondo|deep\s+research|estudia(?:r)?\s+todo\s+sobre|"
+    r"mastery\s+pack|maestr[ií]a\s+profunda|\bomniscient\b)",
+    re.IGNORECASE,
+)
 _STOP_SUFFIXES = {"de", "del", "la", "el", "los", "las", "y", "o", "en", "con", "para", "por", "a", "si"}
 
 
@@ -757,6 +763,7 @@ class ExecutivePreflight:
         }
 
         is_design_turn, design_mode, design_stack_hint = _classify_design_turn(safe_prompt, files)
+        is_omniscient_turn = bool(_OMNISCIENT_INTENT_RE.search(safe_prompt))
         tools_selected, bm25_hint = _select_jit_tools(prompt_lower, files, is_design_turn=is_design_turn)
         recalled_rules = _recall_top_rules(prompt_lower, root_path, limit=3)
         prompt_tokens = _tokenize(prompt_lower)
@@ -785,6 +792,8 @@ class ExecutivePreflight:
             top_pk = pack_hits[0]
             pk_snip = _clean_word_truncate(str(top_pk.get("snippet", "")), 56)
             brief_lines.append(f"[PACK] {top_pk.get('domain_slug', '')}: {pk_snip}")
+        if is_omniscient_turn:
+            brief_lines.append("[OMNISCIENT] Activar skill omniscient-deep-mastery -> CLI omniscient research -> compilar Domain Pack + RLM drill-down.")
         if promoted_instincts_recalled:
             top_inst = promoted_instincts_recalled[0]
             inst_snip = _clean_word_truncate(str(top_inst.get("rule_text", "")), 64)
@@ -847,6 +856,7 @@ class ExecutivePreflight:
             "context_glossary_hits": context_glossary_hits,
             "out_of_scope_constraints": out_of_scope_constraints,
             "is_design_turn": is_design_turn,
+            "is_omniscient_turn": is_omniscient_turn,
             "design_mode": design_mode,
             "design_stack_hint": design_stack_hint,
             "sovereign_taste_recalled": taste_info,

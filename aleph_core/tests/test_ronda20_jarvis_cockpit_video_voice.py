@@ -247,7 +247,7 @@ def test_8_global_invariants_26_skills_5_mcps_skillspector_and_repo_strictly_und
 
     skills_dir = Path.home() / ".gemini" / "config" / "skills"
     skill_names = sorted(d.name for d in skills_dir.iterdir() if d.is_dir() and (d / "SKILL.md").is_file())
-    assert len(skill_names) == 26
+    assert len(skill_names) == 27
     agents_dir = Path.home() / ".agents" / "skills"
     if agents_dir.is_dir():
         ag_names = {d.name for d in agents_dir.iterdir() if d.is_dir() and (d / "SKILL.md").is_file()}
