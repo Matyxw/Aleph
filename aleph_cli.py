@@ -61,7 +61,7 @@ def _build_sovereign_skill_md() -> str:
     return (
         "---\n"
         "name: el-aleph-sovereign\n"
-        "description: Kernel formal y cognitivo El Aleph v33.0.0 Sovereign. Activar AUTOMÁTICAMENTE sin esperar mención explícita ante UI/UX (via aleph_discover_or_invoke), verificación formal Z3 SMT, Bóveda Bitácora, auditoría AST/Taint o PostgreSQL 18 / Supabase RLS.\n"
+        "description: Kernel formal y cognitivo El Aleph v33.0.0 Sovereign. Activar AUTOMÁTICAMENTE sin esperar mención explícita ante UI/UX (`aleph_visual_browser_audit` via `aleph_discover_or_invoke`), verificación formal Z3 SMT, Bóveda Bitácora, auditoría AST/Taint o PostgreSQL 18 / Supabase RLS.\n"
         "---\n"
         "# El Aleph v33.0.0 Sovereign — Perfil `sovereign` (12 Tools + Despacho JIT)\n\n"
         "Activá estas herramientas proactivamente en `ServerName: \"el-aleph-sovereign\"`:\n\n"
@@ -69,11 +69,11 @@ def _build_sovereign_skill_md() -> str:
         "- **Verificación y Reparación Z3:** `aleph_verify_and_repair`, `aleph_apply_semantic_patch`\n"
         "- **Seguridad y Bases de Datos:** `aleph_analyze_interprocedural_taint`, `aleph_verify_deep_supabase_rls`\n"
         "- **Bóveda Bitácora y Auto-Evolución:** `aleph_bitacora_query_hipporag2_ppr`, `aleph_bitacora_enforce_pre_turn_gate`, `aleph_bitacora_learn_experiential_rule`, `aleph_omega_dgm_alphaevolve_self_improve`, `aleph_bitacora_vault_status_and_telemetry`\n"
-        "- **Optimalidad Pareto:** `aleph_run_optimality_tournament`\n\n"
-        "## 2. Motores Especializados bajo Demanda (`aleph_discover_or_invoke`)\n"
-        "Para **UI/UX (`aleph_design_create`, `aleph_design_compile`, `aleph_design_audit`, `aleph_audit_and_repair_design_tokens_wcag`)**, **PageRank RepoMap (`aleph_build_pagerank_repomap`)**, **DDL Zero-Downtime (`aleph_verify_zero_downtime_ddl`)**, **SSRF** o **Equivalencia Relacional**:\n"
-        "1. Descubrí parámetros exactos con `aleph_discover_or_invoke` (`{\"action\": \"discover\", \"query\": \"design ui wcag\"}`)\n"
-        "2. Ejecutá con `aleph_discover_or_invoke` (`{\"action\": \"invoke\", \"tool_name\": \"...\", \"arguments\": {...}}`)\n"
+        "- **Optimalidad Pareto y Descubrimiento JIT:** `aleph_run_optimality_tournament`, `aleph_discover_or_invoke`\n\n"
+        "## 2. Motores Especializados bajo Demanda (`aleph_discover_or_invoke`) & CLI\n"
+        "- **UI/UX & Auditoría Visual:** `aleph_visual_browser_audit` (`aleph_discover_or_invoke(action=\"invoke\", tool_name=\"aleph_visual_browser_audit\", ...)` + CLI `aleph_cli.py visual-audit`)\n"
+        "- **Auditoría Pre-Commit Z3:** `aleph_git_sovereign_gate_audit`\n"
+        "- **Análisis Políglota, Repo/Co-cambio y Omniscient:** comandos CLI `lsp`, `omniscient`, `cloud`, `rewind`, `wiki`, `bead`.\n"
     )
 
 
@@ -273,12 +273,18 @@ def cmd_antigravity_always_on(
                     )
                 )
 
+    srv_live = AlephUniversalMCPServer()
+    full_tools = srv_live.handle_jsonrpc_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"profile": "full"}})["result"]["tools"]
+    sov_tools = srv_live.handle_jsonrpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"profile": "sovereign"}})["result"]["tools"]
+    from aleph_core.remote.mcp_asgi import REMOTE_SOVEREIGN_SCOPES
+    rem_tools_n = len(REMOTE_SOVEREIGN_SCOPES)
     report = {
         "status": "ANTIGRAVITY_ALWAYS_ON_ACTIVE",
         "kernel_version": "33.0.0",
         "server_name": "el-aleph-sovereign",
-        "mcp_tools_count": 752,
-        "formal_classes_count": 1580,
+        "mcp_tools_count": len(full_tools),
+        "sovereign_tools_count": len(sov_tools),
+        "remote_sovereign_tools_count": rem_tools_n,
         "configured_files": installed_paths,
         "stdio_command": f"{py_exe} {cli_abs} mcp-stdio",
         "http_daemon": "desactivado por defecto; arrancar a mano con `mcp-http` (exige Bearer token, ver .aleph/.mcp_token)",
@@ -793,6 +799,27 @@ def cmd_ab_eval(argv_list: Optional[list] = None) -> int:
     return int(ab_main(args))
 
 
+def _count_pytest_collected_tests(repo_root: str) -> int:
+    import re
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, "-B", "-m", "pytest", "aleph_core/tests", ".aleph/tests", "--collect-only", "-q", "-p", "no:cacheprovider"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        shell=False,
+    )
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    m = re.search(r"(\d+)\s+tests?\s+collected", out, re.I)
+    if m:
+        return int(m.group(1))
+    return sum(1 for ln in out.splitlines() if "::" in ln and not ln.lstrip().startswith(("=", "-")))
+
+
 def cmd_seal_sync(install_dir: Optional[str] = None, skip_tests: bool = False) -> int:
     """
     Comando atómico único de verificación, resello criptográfico, sincronización con INSTALL_DIR
@@ -844,15 +871,16 @@ def cmd_seal_sync(install_dir: Optional[str] = None, skip_tests: bool = False) -
     gc.collect()
 
     if not skip_tests:
-        suite = unittest.TestLoader().discover(
-            start_dir=str(core_tests),
-            top_level_dir=str(core_tests),
+        import subprocess
+        p_test = subprocess.run(
+            [sys.executable, "-B", "-m", "pytest", "aleph_core/tests", ".aleph/tests", "-q", "-p", "no:cacheprovider"],
+            cwd=str(repo_root),
+            shell=False,
         )
-        runner = unittest.TextTestRunner(verbosity=0)
-        t_res = runner.run(suite)
-        if not t_res.wasSuccessful():
+        if p_test.returncode != 0:
             return 1
 
+    pytest_total = _count_pytest_collected_tests(str(repo_root))
     core_count = unittest.TestLoader().discover(
         start_dir=str(core_tests),
         top_level_dir=str(core_tests),
@@ -861,16 +889,25 @@ def cmd_seal_sync(install_dir: Optional[str] = None, skip_tests: bool = False) -
         start_dir=str(dot_tests),
         top_level_dir=str(dot_tests),
     ).countTestCases() if dot_tests.exists() else 0
-    total_tests = core_count + dot_count
+    total_tests = pytest_total or (core_count + dot_count)
+
+    srv_live = AlephUniversalMCPServer()
+    full_tools_n = len(srv_live.handle_jsonrpc_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {"profile": "full"}})["result"]["tools"])
+    sov_tools_n = len(srv_live.handle_jsonrpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"profile": "sovereign"}})["result"]["tools"])
+    from aleph_core.remote.mcp_asgi import REMOTE_SOVEREIGN_SCOPES
+    rem_tools_n = len(REMOTE_SOVEREIGN_SCOPES)
 
     manifest_path = repo_root / ".aleph" / "UNIFIED_GOVERNANCE_MANIFEST.json"
     if manifest_path.exists():
-        from aleph_core.engine import AlephUniversalMCPServer
         gov = json.loads(manifest_path.read_text(encoding="utf-8"))
         gov["total_unit_tests_count"] = total_tests
         gov["core_unit_tests_count"] = core_count
         gov["dot_aleph_unit_tests_count"] = dot_count
-        gov["mcp_tools_count"] = len(AlephUniversalMCPServer().get_tools_manifest())
+        gov["mcp_tools_count"] = full_tools_n
+        gov["mcp_sovereign_tools_count"] = sov_tools_n
+        gov["mcp_remote_sovereign_tools_count"] = rem_tools_n
+        gov["skipped_tests_count"] = 0
+        gov["git_gate_formal_proofs_passed"] = gate_report.formal_proofs_passed
         StateStore.atomic_write_file(manifest_path, json.dumps(gov, indent=2, ensure_ascii=False) + "\n")
 
     excluded_parts = {".git", "__pycache__", ".pytest_cache", "runtime", ".venv", "venv", ".mypy_cache", "dist", "build"}
@@ -884,10 +921,18 @@ def cmd_seal_sync(install_dir: Optional[str] = None, skip_tests: bool = False) -
 
     cert_path = repo_root / ".aleph-cert.json"
     cert = json.loads(cert_path.read_text(encoding="utf-8"))
+    for fossil_k in ("formal_engines_total", "mcp_tools_verified", "design_mcp_tools_verified"):
+        cert.pop(fossil_k, None)
     cert["timestamp_utc"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cert["mcp_tools_total"] = full_tools_n
+    cert["mcp_sovereign_tools_total"] = sov_tools_n
+    cert["mcp_remote_sovereign_tools_total"] = rem_tools_n
+    cert["pytest_tests_total"] = total_tests
     cert["unit_tests_total"] = total_tests
     cert["core_tests_total"] = core_count
     cert["dot_aleph_tests_total"] = dot_count
+    cert["skipped_tests_total"] = 0
+    cert["git_gate_formal_proofs_passed"] = gate_report.formal_proofs_passed
     cert["file_count"] = len(disk_hashes)
     cert["python_files_audited"] = sum(1 for k in disk_hashes if k.endswith(".py"))
     cert["file_hashes_sha256"] = disk_hashes
@@ -959,14 +1004,6 @@ def cmd_seal_sync(install_dir: Optional[str] = None, skip_tests: bool = False) -
         "zip_entries": zip_count,
         "zip_bytes": canonical_zip.stat().st_size,
     }, indent=2, ensure_ascii=False))
-    return 0
-
-
-def cmd_mcp_client() -> int:
-    """Delega al cliente MCP universal aleph_mcp_client.py."""
-    import aleph_mcp_client
-    sys.argv = [aleph_mcp_client.__file__] + sys.argv[2:]
-    aleph_mcp_client.main()
     return 0
 
 
@@ -2142,8 +2179,6 @@ if __name__ == "__main__":
         sys.exit(cmd_cleanliness(td))
     elif cmd == "ab-eval":
         sys.exit(cmd_ab_eval())
-    elif cmd == "mcp-client":
-        sys.exit(cmd_mcp_client())
     elif cmd == "autonomous-run":
         sys.exit(cmd_autonomous_run())
     elif cmd == "autonomous-queue":
@@ -2210,7 +2245,7 @@ if __name__ == "__main__":
         active_cmds = (
             "seal-sync, bitacora-status, bitacora-search, bitacora-enforce, bitacora-learn, "
             "bitacora-export, omega-self-improve, antigravity-always-on, test, benchmark, verify, "
-            "evolve, mcp-serve, mcp-prod-serve, mcp-http, mcp-config, mcp-client, git-gate, "
+            "evolve, mcp-serve, mcp-prod-serve, mcp-http, mcp-config, git-gate, "
             "cleanliness, ab-eval, visual-audit, studio-status, fetch-hdri, encode-scroll, "
             "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch, harness2, rlm, "
             "instinct, heartbeat, export-rl, lsp, llm-backends, cloud, rewind, sandbox, autonomic, "

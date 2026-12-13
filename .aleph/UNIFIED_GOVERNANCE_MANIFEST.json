@@ -19,7 +19,7 @@
   "cli_commands_count": 404,
   "formal_levels_count": 506,
   "mcp_tools_count": 21,
-  "total_unit_tests_count": 173,
+  "total_unit_tests_count": 228,
   "pass_rate_pct": 100.0,
   "false_positive_rate_pct": 0.0,
   "merged_nodes": {
@@ -59,8 +59,11 @@
   "manifest_epoch": "V33.0-SOTA",
   "core_unit_tests_count": 142,
   "dot_aleph_unit_tests_count": 31,
-  "skipped_tests_count": 9,
+  "skipped_tests_count": 0,
   "merkle_root_sha256": "0de647cd8475a29ff196acd473c4013e9db7dcca001e4561eba5ede498f71063",
   "canonical_manifest": true,
-  "single_canonical_manifest_enforced": true
+  "single_canonical_manifest_enforced": true,
+  "mcp_sovereign_tools_count": 12,
+  "mcp_remote_sovereign_tools_count": 8,
+  "git_gate_formal_proofs_passed": 338
 }

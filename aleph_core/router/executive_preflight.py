@@ -300,7 +300,7 @@ def _select_jit_tools(
 
     if is_design_turn:
         _add("aleph_discover_or_invoke")
-        bm25_hint = "aleph_design_create aleph_design_compile aleph_design_audit aleph_audit_and_repair_design_tokens_wcag"
+        bm25_hint = "aleph_visual_browser_audit visual_audit"
     if any(k in prompt_lower for k in ("rls", "supabase", "postgres", "sql", "ddl", "schema", "migration")):
         _add("aleph_verify_deep_supabase_rls")
     if any(k in prompt_lower for k in ("taint", "ssrf", "xss", "security", "seguridad", "injection", "auth", "token", "secret")):

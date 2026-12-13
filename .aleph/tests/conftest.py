@@ -26,7 +26,6 @@ def isolate_repo_dot_aleph() -> None:
         str(_ROOT),
         str(_ALEPH),
         str(_ALEPH / "lib"),
-        str(_ALEPH / "v4_engine"),
         str(_ALEPH / "scripts"),
         str(_ALEPH / "hooks"),
     ]
@@ -46,7 +45,7 @@ def isolate_repo_dot_aleph() -> None:
 
     for mod_name in list(sys.modules):
         top = mod_name.split(".")[0]
-        if top not in {"lib", "scripts", "hooks", "v4_engine"}:
+        if top not in {"lib", "scripts", "hooks"}:
             continue
         mod = sys.modules.get(mod_name)
         mod_file = getattr(mod, "__file__", None)
@@ -97,11 +96,5 @@ def _chromium_or_playwright_disponible() -> bool:
 
 
 def pytest_collection_modifyitems(config, items):
-    if pytest is None or _chromium_or_playwright_disponible():
-        return
-    skip = pytest.mark.skip(
-        reason="requiere Chromium+Selenium o Playwright+Chromium"
-    )
-    for item in items:
-        if item.fspath.basename == "test_aleph_live_oracle.py" and "live" in item.name.lower():
-            item.add_marker(skip)
+    _ = config, items
+    return

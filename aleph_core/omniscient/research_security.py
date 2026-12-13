@@ -669,7 +669,7 @@ class OmniscientCampaignRunner:
         pdir = os.path.join(self.packs_root, slug)
         rdir = os.path.join(pdir, "raw_sources")
         os.makedirs(rdir, exist_ok=True)
-        docs, rows = [], []
+        docs, rows, sum_items = [], [], []
         for idx, u in enumerate(urls):
             md = str(AgentReachBridge.fetch_safe_intel(str(u), allow_local_for_test=allow_local_for_test).get("markdown") or "")
             sha = hashlib.sha256(md.encode("utf-8")).hexdigest()
@@ -677,6 +677,8 @@ class OmniscientCampaignRunner:
             tier = classify_provenance_tier(doc)
             docs.append(doc)
             rows.append((doc.doc_id, str(u), tier, md))
+            snip = " ".join(md.split())[:120]
+            sum_items.append((idx + 1, doc.doc_id, tier, str(u), sha[:12], snip))
             Path(os.path.join(rdir, f"{sha}.json")).write_text(json.dumps({"url": str(u), "sha256": sha, "tier": tier, "markdown": md}, ensure_ascii=False), encoding="utf-8")
         n_eff = compute_effective_independent_sources(docs)
         dbp = os.path.join(pdir, "index.sqlite")
@@ -692,10 +694,27 @@ class OmniscientCampaignRunner:
         Path(os.path.join(pdir, "claim_graph.jsonl")).write_text("\n".join(json.dumps({"doc_id": r[0], "url": r[1], "tier": r[2]}) for r in rows), encoding="utf-8")
         man = {"domain_slug": slug, "sources_count": len(docs), "n_eff": n_eff, "sqlite": ro_info, "updated_utc": datetime.now(timezone.utc).isoformat()}
         Path(os.path.join(pdir, "manifest.json")).write_text(json.dumps(man, indent=2, ensure_ascii=False), encoding="utf-8")
+        wiki_synced, wiki_slug = False, ""
         if sync_wiki:
             from aleph_core.memory.llm_wiki import CompiledLLMWiki
-            CompiledLLMWiki(os.path.join(pdir, "wiki")).ingest_source(f"{slug}.md", f"# {slug}\nSources: {len(docs)}, N_eff: {n_eff}\n")
-        return {"ok": True, "pack_dir": pdir, "db_path": dbp, **man}
+
+            wiki_dir = os.path.join(pdir, "wiki")
+            wiki = CompiledLLMWiki(wiki_dir)
+            wiki.init_vault(wiki_dir)
+            digest_path = os.path.join(pdir, f"{slug}_pack_summary.md")
+            lines = [f"# Domain Pack: {slug}", "", f"- Sources: {len(docs)}", f"- N_eff: {n_eff}", ""]
+            for num, did, tr, u_str, sh12, sn in sum_items:
+                lines.append(f"{num}. `{did}` (Tier {tr}, sha256={sh12}): {u_str} — {sn}")
+            Path(digest_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+            wiki_res = wiki.ingest_source(
+                source_path=digest_path,
+                title=f"Domain Pack {slug}",
+                summary=f"Compiled omniscient pack for {slug} ({len(docs)} sources, N_eff={n_eff}).",
+                kind="concepts",
+                tags=["omniscient", "domain-pack", slug],
+            )
+            wiki_synced, wiki_slug = True, str(wiki_res.get("slug", ""))
+        return {"ok": True, "pack_dir": pdir, "db_path": dbp, "wiki_synced": wiki_synced, "wiki_slug": wiki_slug, **man}
 
     def query_domain_pack(self, domain_slug: str, query: str, limit: int = 5) -> List[Dict[str, Any]]:
         slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(domain_slug).strip()).strip("-") or "pack"

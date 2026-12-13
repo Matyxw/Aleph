@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import html as _html
 import ipaddress
 import json
 import logging
@@ -25,7 +27,7 @@ import sqlite3
 import subprocess
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,6 +36,7 @@ from aleph_core.config import get_runtime_dir
 from aleph_core.security.aegis_shield import AegisShield
 from aleph_core.security.immutable_boundary import (
     IMMUTABLE_LAYER0_RELPATHS,
+    ImmutableBoundaryViolation,
     assert_mutable_surface,
     compute_boundary_manifest,
 )
@@ -82,6 +85,33 @@ def _is_safe_bridge_url(url: str) -> bool:
     except ValueError as exc:
         _LOG.debug("Bridge host resolved as DNS name (%s): %s", host, exc)
     return True
+
+
+def _validate_video_studio_path(raw_path: str, allowed_roots: Sequence[str], repo_root: str) -> str:
+    raw = str(raw_path or "").strip()
+    if not raw or "\x00" in raw:
+        raise PermissionError("VIDEO_PATH_INVALID")
+    _drv, tail = os.path.splitdrive(raw)
+    if ":" in tail or ":" in raw[2:]:
+        raise PermissionError("VIDEO_PATH_ADS_FORBIDDEN")
+    real_target = os.path.realpath(os.path.abspath(raw))
+    real_repo = os.path.realpath(os.path.abspath(repo_root))
+    norm_t = os.path.normcase(real_target)
+    norm_repo = os.path.normcase(real_repo)
+    try:
+        if os.path.commonpath([norm_repo, norm_t]) == norm_repo:
+            raise PermissionError("VIDEO_PATH_IN_REPO_FORBIDDEN")
+    except ValueError as exc:
+        _LOG.debug("Video path on distinct drive vs repo (%s): %s", raw, exc)
+    for root in allowed_roots:
+        real_r = os.path.realpath(os.path.abspath(str(root)))
+        norm_r = os.path.normcase(real_r)
+        try:
+            if os.path.commonpath([norm_r, norm_t]) == norm_r:
+                return real_target
+        except ValueError:
+            continue
+    raise PermissionError("VIDEO_PATH_OUTSIDE_ALLOWLIST")
 
 
 def _ro_sqlite_query(db_path: str, sql: str, params: Tuple[Any, ...] = ()) -> List[Dict[str, Any]]:
@@ -379,9 +409,30 @@ class HumanApprovalGate:
         risk_level: str = "high",
         ttl_sec: int = 600,
     ) -> Dict[str, Any]:
-        norm_t = str(target or "").replace("\\", "/").strip()
-        if any(norm_t.endswith(rel) or rel in norm_t for rel in IMMUTABLE_LAYER0_RELPATHS) or ".git/" in norm_t or norm_t.endswith("/.git") or "/" in norm_t:
+        s_target = str(target or "").strip()
+        if "\x00" in s_target:
+            raise ImmutableBoundaryViolation("Null byte in target path forbidden")
+        _drv, tail = os.path.splitdrive(s_target)
+        if ":" in tail or ":" in s_target[2:]:
+            raise ImmutableBoundaryViolation("NTFS Alternate Data Stream forbidden")
+        norm_t = s_target.replace("\\", "/")
+        norm_low = norm_t.lower()
+        crit_os = ("/windows/system32", "/windows/syswow64", "/.ssh/", "/etc/passwd", "/etc/shadow", "/.git/")
+        if any(c in norm_low for c in crit_os) or norm_low.endswith(("/.ssh", "/.git")):
+            raise ImmutableBoundaryViolation(f"Critical protected target blocked: {s_target}")
+        if any(norm_low == r.lower() or norm_low.endswith("/" + r.lower()) for r in IMMUTABLE_LAYER0_RELPATHS):
             assert_mutable_surface(target, repo_root)
+        looks_like_path = ("/" in s_target) or ("\\" in s_target) or (len(s_target) >= 2 and s_target[1] == ":")
+        if looks_like_path:
+            real_repo = os.path.normcase(os.path.realpath(os.path.abspath(repo_root)))
+            real_tgt = os.path.normcase(os.path.realpath(os.path.abspath(s_target)))
+            inside_repo = False
+            try:
+                inside_repo = os.path.commonpath([real_repo, real_tgt]) == real_repo
+            except ValueError:
+                inside_repo = False
+            if inside_repo:
+                assert_mutable_surface(target, repo_root)
 
         scan = AegisShield.scan_text(f"{target}\n{summary}")
         if not scan.safe:
@@ -680,20 +731,61 @@ def create_cockpit_app(
     repo_root: str,
     static_dir: Optional[str] = None,
     cockpit_token: Optional[str] = None,
+    session_token: Optional[str] = None,
+    approval_token: Optional[str] = None,
+    allowed_video_roots: Optional[Sequence[str]] = None,
 ) -> Any:
     from concurrent.futures import ThreadPoolExecutor
     from starlette.applications import Starlette
-    from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+    from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
     from starlette.routing import Mount, Route, WebSocketRoute
     from starlette.staticfiles import StaticFiles
     from starlette.websockets import WebSocket, WebSocketDisconnect
 
     repo_abs = os.path.abspath(repo_root)
     dist_dir = static_dir or os.path.join(str(Path.home()), ".aleph", "cockpit", "dist")
-    token = (cockpit_token or secrets.token_hex(32)).strip()
+    token = str(session_token or cockpit_token or os.environ.get("ALEPH_COCKPIT_TOKEN") or secrets.token_urlsafe(32)).strip()
+    human_app_tok = str(approval_token or os.environ.get("ALEPH_HUMAN_APPROVAL_TOKEN") or secrets.token_urlsafe(32)).strip()
+    if hmac.compare_digest(token, human_app_tok):
+        human_app_tok = hmac.new(token.encode("utf-8"), b"aleph-human-approval-v1", hashlib.sha256).hexdigest()
+
+    default_video_roots = [
+        os.path.join(os.path.expanduser("~"), "Desktop", "aleph_video_studio_demo"),
+        os.path.join(os.path.expanduser("~"), ".aleph", "video_studio"),
+    ]
+    video_roots: List[str] = list(allowed_video_roots) if allowed_video_roots is not None else default_video_roots
+
     hub = SwarmOrchestratorHub()
     gate = HumanApprovalGate(hub=hub)
-    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aleph_cockpit")
+    state_box: Dict[str, Any] = {"executor": None, "shutdown": False}
+
+    def _get_executor() -> ThreadPoolExecutor:
+        cur = state_box.get("executor")
+        if cur is None or state_box.get("shutdown"):
+            cur = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aleph-cockpit")
+            state_box["executor"] = cur
+            state_box["shutdown"] = False
+        return cur
+
+    def _shutdown_executor() -> None:
+        cur = state_box.get("executor")
+        if cur is not None:
+            cur.shutdown(wait=False, cancel_futures=True)
+        state_box["shutdown"] = True
+
+    @asynccontextmanager
+    async def _lifespan(app_inst: Starlette):
+        ex = ThreadPoolExecutor(max_workers=2, thread_name_prefix="aleph-cockpit")
+        state_box["executor"] = ex
+        state_box["shutdown"] = False
+        app_inst.state.executor = ex
+        app_inst.state.executor_shutdown = False
+        try:
+            yield
+        finally:
+            ex.shutdown(wait=False, cancel_futures=True)
+            state_box["shutdown"] = True
+            app_inst.state.executor_shutdown = True
 
     def _auth_guard(req: Any) -> Optional[JSONResponse]:
         if not _is_local_origin(req.headers.get("origin")):
@@ -724,9 +816,11 @@ def create_cockpit_app(
         return JSONResponse(hub.snapshot(gate))
 
     async def api_session_token(req: Any) -> JSONResponse:
-        if not _is_local_origin(req.headers.get("origin")):
-            return JSONResponse({"error": "origin_forbidden"}, status_code=403)
-        return JSONResponse({"cockpit_token": token})
+        sfs = str(req.headers.get("sec-fetch-site") or "").strip().lower()
+        orig = req.headers.get("origin")
+        if sfs != "same-origin" or (orig and not _is_local_origin(orig)):
+            return JSONResponse({"error": "FORBIDDEN_NON_BROWSER_ORIGIN"}, status_code=403, headers={"Cache-Control": "no-store"})
+        return JSONResponse({"cockpit_token": token}, headers={"Cache-Control": "no-store"})
 
     async def api_events(_req: Any) -> StreamingResponse:
         q = hub.subscribe(asyncio.get_running_loop())
@@ -775,8 +869,17 @@ def create_cockpit_app(
         err, body = await _post_body(req)
         if err is not None:
             return err
+        pin = (os.environ.get("ALEPH_HUMAN_APPROVAL_PIN") or "").strip()
+        expected_app = pin if pin else human_app_tok
+        supplied_app = str(req.headers.get("x-aleph-human-approval") or "").strip()
+        if not supplied_app or not hmac.compare_digest(supplied_app, expected_app):
+            return JSONResponse({"error": "HUMAN_APPROVAL_TOKEN_REQUIRED"}, status_code=403)
         aid = str(req.path_params.get("approval_id") or "")
-        return JSONResponse(gate.decide(aid, str(body.get("decision", "")), actor_role=str(body.get("actor_role", "")), actor_id=str(body.get("actor_id", "cockpit"))))
+        try:
+            res = gate.decide(aid, str(body.get("decision", "")), actor_role=str(body.get("actor_role", "")), actor_id=str(body.get("actor_id", "cockpit")))
+            return JSONResponse(res)
+        except (PermissionError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
 
     async def post_voice(req: Any) -> JSONResponse:
         err, body = await _post_body(req)
@@ -794,8 +897,16 @@ def create_cockpit_app(
         err, body = await _post_body(req)
         if err is not None:
             return err
+        def_root = video_roots[0] if video_roots else os.path.join(os.path.expanduser("~"), "Desktop", "aleph_video_studio_demo")
+        raw_proj = str(body.get("project_dir") or def_root).strip() or def_root
+        raw_mp4 = str(body.get("output_mp4") or os.path.join(def_root, "cockpit_render.mp4")).strip() or os.path.join(def_root, "cockpit_render.mp4")
+        try:
+            proj_ok = _validate_video_studio_path(raw_proj, video_roots, repo_abs)
+            mp4_ok = _validate_video_studio_path(raw_mp4, video_roots, repo_abs)
+        except (PermissionError, ValueError) as exc:
+            return JSONResponse({"error": str(exc)}, status_code=403)
         loop = asyncio.get_running_loop()
-        return JSONResponse(await loop.run_in_executor(executor, HyperFramesStudioBridge.render_html_video, str(body.get("project_dir") or ""), str(body.get("output_mp4") or ""), body.get("html_content")))
+        return JSONResponse(await loop.run_in_executor(_get_executor(), HyperFramesStudioBridge.render_html_video, proj_ok, mp4_ok, body.get("html_content")))
 
     def _canary_status_payload() -> Dict[str, Any]:
         from aleph_core.omniscient import get_omniscient_dir
@@ -874,11 +985,21 @@ def create_cockpit_app(
             hub.publish_event("goodhart.telemetry", "goodhart_sentinel", res)
         return JSONResponse(res)
 
-    async def spa_index(_req: Any) -> Response:
+    async def spa_index(req: Any) -> Response:
         idx = os.path.join(dist_dir, "index.html")
-        if os.path.isfile(idx):
-            return FileResponse(idx)
-        return HTMLResponse("<html><body><h1>El Aleph JARVIS Cockpit API Ready</h1></body></html>")
+        raw_html = Path(idx).read_text(encoding="utf-8") if os.path.isfile(idx) else "<!doctype html><html><head></head><body><h1>El Aleph JARVIS Cockpit API Ready</h1></body></html>"
+        sf_mode = str(req.headers.get("sec-fetch-mode") or "").strip().lower()
+        sf_dest = str(req.headers.get("sec-fetch-dest") or "").strip().lower()
+        is_doc_nav = (sf_mode == "navigate" and sf_dest == "document")
+        metas = f'<meta name="aleph-cockpit-token" content="{_html.escape(token, quote=True)}">'
+        if is_doc_nav:
+            metas += f'<meta name="aleph-human-approval-token" content="{_html.escape(human_app_tok, quote=True)}">'
+        if "</head>" in raw_html:
+            injected = raw_html.replace("</head>", f"{metas}</head>", 1)
+        else:
+            injected = f"{metas}{raw_html}"
+        hdrs = {"Cache-Control": "no-store", "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff"}
+        return HTMLResponse(injected, headers=hdrs)
 
     routes: List[Any] = [
         Route("/healthz", healthz, methods=["GET"]),
@@ -902,4 +1023,10 @@ def create_cockpit_app(
     if os.path.isdir(assets_dir):
         routes.append(Mount("/assets", StaticFiles(directory=assets_dir), name="assets"))
     routes.append(Route("/", spa_index, methods=["GET"]))
-    return Starlette(routes=routes)
+    app_inst = Starlette(routes=routes, lifespan=_lifespan)
+    app_inst.state.cockpit_token = token
+    app_inst.state.human_approval_token = human_app_tok
+    app_inst.state.executor = None
+    app_inst.state.executor_shutdown = False
+    app_inst.state.shutdown_executor = _shutdown_executor
+    return app_inst
