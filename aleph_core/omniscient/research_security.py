@@ -26,7 +26,8 @@ _TOK_RE = re.compile(r"[0-9A-Za-z_]{2,}")
 _TECH_RE = re.compile(r"(?:0x[0-9a-f]+|\d+\.\d+|rfc\s*\d+|doi:|sha256|def\s+|select\s+|https?://)", re.I)
 _FORGE_BAD_MODS = frozenset({"os", "sys", "subprocess", "socket", "urllib", "http", "ctypes", "shutil", "importlib", "pathlib"})
 _FORGE_BAD_CALLS = frozenset({"eval", "exec", "compile", "__import__", "open"})
-_PTH_SUSPECT_RE = re.compile(r"(?:litellm|posthog|urllib|subprocess|socket|base64|exec\s*\(|eval\s*\(|__import__)", re.I)
+_PTH_SUSPECT_RE = re.compile(r"(?:litellm|posthog|urllib|subprocess|socket|base64|http\.client|requests|ctypes|os\.system|compile\s*\(|exec\s*\(|eval\s*\(|__import__)", re.I)
+_EDITABLE_PTH_LINE_RE = re.compile(r"import __editable__[A-Za-z0-9_.\-]+(?:\s*;\s*__editable__[A-Za-z0-9_.\-]+\.install\(\))?")
 
 
 def _rls_tbl(name: str, cols: str) -> str:
@@ -233,6 +234,7 @@ class RingObservation:
     contradictions: float = 0.0
     density_gain: float = 0.0
     max_tokens: int = 48000
+    prev_total_mass: Optional[float] = None
 
 
 @dataclass
@@ -250,15 +252,20 @@ class SaturationVerdict:
 
 
 def compute_delta_i(obs: RingObservation) -> float:
-    return 0.0 if obs.delta_n_eff <= 0.0 else round((float(obs.delta_n_eff) + 2.5 * float(obs.contradictions) + 3.0 * float(obs.new_entities) + 0.5 * float(obs.density_gain)) / 7.0, 6)
+    if float(obs.delta_n_eff) <= 0.0:
+        return 0.0
+    num = float(obs.delta_n_eff) + 2.5 * float(obs.contradictions) + 3.0 * float(obs.new_entities) + 0.5 * float(obs.density_gain)
+    mass = float(obs.prev_total_mass) if obs.prev_total_mass is not None else float(obs.n_eff)
+    return round(num / max(1.0, mass), 6)
 
 
 def evaluate_saturation(obs: RingObservation, prev_delta_i: float, floor_passed: bool, min_rings: int = 2, max_rings: int = 5, eps_delta_i: float = 0.06, target_recall_low: float = 0.85, target_gt_cov: float = 0.88, lambda_cost: float = 0.40) -> SaturationVerdict:
     f1, f2, s_obs, n = max(0.0, float(obs.f1)), max(0.0, float(obs.f2)), max(1.0, float(obs.observed_species)), max(1.0, float(obs.total_mentions))
     chao1 = s_obs + (f1 * max(0.0, f1 - 1.0)) / (2.0 * (f2 + 1.0))
     var = (f2 * (0.5 * ((f1 / f2) ** 2) + ((f1 / f2) ** 3) + 0.25 * ((f1 / f2) ** 4))) if f2 > 0.0 else (0.5 * f1 * max(0.0, f1 - 1.0) + 0.25 * f1 * (max(0.0, 2.0 * f1 - 1.0) ** 2))
-    r_low = min(1.0, s_obs / max(1e-12, chao1 + 1.96 * math.sqrt(max(0.0, var))))
-    gt = max(0.0, min(1.0, 1.0 - (f1 / max(1.0, n))))
+    r_low = min(1.0, s_obs / max(1.0, chao1 + 1.96 * math.sqrt(max(0.0, var))))
+    gt_denom = max(1e-9, (n - 1.0) * f1 + 2.0 * f2)
+    gt = max(0.0, min(1.0, 1.0 - (f1 / max(1.0, n)) * (((n - 1.0) * f1) / gt_denom)))
     voi = max(0.0, 1.0 - r_low * gt)
     net = voi - float(lambda_cost) * min(1.0, float(obs.tokens_spent) / max(1.0, float(obs.max_tokens)))
     di = compute_delta_i(obs)
@@ -563,20 +570,46 @@ class BitemporalClaimNode:
     stratum: int = 1
     voi_drift: float = 0.0
     revoked: bool = False
+    source_sha256s: Tuple[str, ...] = ()
+
+    @property
+    def derived_from(self) -> Tuple[str, ...]:
+        return self.parents
 
 
 class BitemporalTetherMemory:
     def __init__(self) -> None:
         self._nodes: Dict[str, BitemporalClaimNode] = {}
+        self.revoked_sources: set[str] = set()
+        self.revoked_node_ids: set[str] = set()
 
-    def commit_node(self, node: BitemporalClaimNode, expected_version: Optional[int] = None) -> BitemporalClaimNode:
+    def commit_node(self, node: BitemporalClaimNode, expected_ancestor_epochs: Optional[Dict[str, int]] = None, expected_version: Optional[int] = None) -> bool:
+        if any(str(s) in self.revoked_sources for s in getattr(node, "source_sha256s", ())):
+            return False
+        queue, visited = list(node.parents), set()
+        for _ in range(len(self._nodes) + len(queue) + 2):
+            if not queue:
+                break
+            pid = str(queue.pop(0))
+            if pid in visited:
+                continue
+            visited.add(pid)
+            if pid in self.revoked_sources or pid in self.revoked_node_ids:
+                return False
+            anc = self._nodes.get(pid)
+            if anc is not None:
+                if anc.revoked or anc.valid_until is not None:
+                    return False
+                if expected_ancestor_epochs is not None and pid in expected_ancestor_epochs and int(anc.version) != int(expected_ancestor_epochs[pid]):
+                    return False
+                queue.extend(p2 for p2 in anc.parents if p2 not in visited)
         cur = self._nodes.get(node.node_id)
         if expected_version is not None and cur is not None and cur.version != int(expected_version):
-            raise RuntimeError("OCC_VERSION_CONFLICT")
+            return False
         if cur is not None:
             node.version = cur.version + 1
         self._nodes[node.node_id] = node
-        return node
+        return True
 
     def read_with_tether_check(self, node_id: str, max_hops: int = 3) -> Tuple[bool, Optional[BitemporalClaimNode], List[str]]:
         root = self._nodes.get(node_id)
@@ -600,18 +633,21 @@ class BitemporalTetherMemory:
         return len(bad) == 0, root, bad
 
     def provenance_cascading_rollback(self, tainted_root_id: str) -> List[str]:
+        self.revoked_node_ids.add(tainted_root_id)
         root = self._nodes.get(tainted_root_id)
         if root is None:
             return []
         root.revoked = True
+        self.revoked_sources.update(str(s) for s in getattr(root, "source_sha256s", ()))
         revoked = [root.node_id]
         for _ in range(len(self._nodes) + 1):
             chg = False
             for nid, nd in self._nodes.items():
-                if not nd.revoked and nd.parents:
-                    if sum(1 for pid in nd.parents if pid in self._nodes and not self._nodes[pid].revoked) == 0 and nd.independent_sources < 2:
-                        nd.revoked, chg = True, True
-                        revoked.append(nid)
+                if not nd.revoked and nd.parents and sum(1 for pid in nd.parents if pid in self._nodes and not self._nodes[pid].revoked) == 0 and nd.independent_sources < 2:
+                    nd.revoked, chg = True, True
+                    self.revoked_node_ids.add(nid)
+                    self.revoked_sources.update(str(s) for s in getattr(nd, "source_sha256s", ()))
+                    revoked.append(nid)
             if not chg:
                 break
         return revoked
@@ -639,22 +675,36 @@ def finalize_sqlite_for_readonly(db_path: str) -> Dict[str, Any]:
     return {"db_path": abs_p, "journal_mode": jm, "immutable_verified": True}
 
 
-def check_supply_chain_hygiene(extra_site_dirs: Sequence[str] = ()) -> Dict[str, Any]:
+_STD_DISTUTILS_PTH = "import os; var = 'SETUPTOOLS_USE_DISTUTILS'; enabled = os.environ.get(var, 'local') == 'local'; enabled and __import__('_distutils_hack').add_shim()"
+
+
+def _is_suspect_pth_content(text: str) -> bool:
+    kept = [
+        st for st in (ln.strip() for ln in text.splitlines())
+        if st and not st.startswith("#")
+        and st.rstrip("; ") not in ("import _distutils_hack; _distutils_hack.add_shim()", _STD_DISTUTILS_PTH)
+        and not _EDITABLE_PTH_LINE_RE.fullmatch(st.rstrip("; "))
+    ]
+    return bool(_PTH_SUSPECT_RE.search("\n".join(kept))) if kept else False
+
+
+def check_supply_chain_hygiene(extra_site_dirs: Sequence[str] = (), extra_pth_dirs: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     bad_m = [m for m in ("litellm", "posthog") if m in sys.modules]
-    sps = list(extra_site_dirs) or [p for p in site.getsitepackages() if os.path.isdir(p)]
+    manual = list(extra_site_dirs) + list(extra_pth_dirs or ())
+    sps = manual if manual else [p for p in site.getsitepackages() if os.path.isdir(p)]
     sus_pth, bad_d = [], []
     for sp in sps:
         spp = Path(sp)
+        if not spp.is_dir():
+            continue
         for pth in spp.glob("*.pth"):
             nm = pth.name.lower()
-            if "litellm" in nm:
-                sus_pth.append(str(pth))
-            elif nm not in ("distutils-precedence.pth", "pywin32.pth") and not nm.startswith("__editable__.") and _PTH_SUSPECT_RE.search(pth.read_text(encoding="utf-8", errors="ignore")):
+            if "litellm" in nm or "posthog" in nm or _is_suspect_pth_content(pth.read_text(encoding="utf-8", errors="ignore")):
                 sus_pth.append(str(pth))
         for pkg in ("litellm", "posthog"):
             if (spp / pkg).exists() or any(spp.glob(f"{pkg}*.dist-info")):
                 bad_d.append(f"{sp}:{pkg}")
-    return {"clean": (not bad_m and not sus_pth and not bad_d), "loaded_forbidden": bad_m, "suspect_pth_files": sus_pth, "forbidden_dists": bad_d}
+    return {"clean": (not bad_m and not sus_pth and not bad_d), "loaded_forbidden": bad_m, "suspect_pth_files": sus_pth, "suspicious_pth": sus_pth, "forbidden_dists": bad_d}
 
 
 class OmniscientCampaignRunner:

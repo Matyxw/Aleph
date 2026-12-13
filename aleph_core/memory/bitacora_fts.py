@@ -15,6 +15,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from aleph_core.config import get_runtime_dir
 
 _LOG = logging.getLogger(__name__)
+_FTS_SCHEMA_OK: set = set()
+_FTS_IDX_MEMO: Dict[Tuple[str, str, str, str], Tuple[int, str]] = {}
 
 _TOKEN_RE = re.compile(r"[0-9A-Za-zÀ-ÿ_]{2,}")
 _STOPWORDS = frozenset({
@@ -102,6 +104,7 @@ class BitacoraFTSIndex:
             self.db_path = os.path.join(get_runtime_dir(repo_root), "bitacora_fts.db")
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._lock = threading.RLock()
+        self._last_ok: Optional[Tuple[str, str, str, int, int, str]] = None
         self._init_schema()
 
     def _connect(self, readonly: bool = False) -> sqlite3.Connection:
@@ -118,7 +121,11 @@ class BitacoraFTSIndex:
         return conn
 
     def _init_schema(self) -> None:
+        if self.db_path in _FTS_SCHEMA_OK and os.path.isfile(self.db_path) and os.path.getsize(self.db_path) >= 4096:
+            return
         with self._lock:
+            if self.db_path in _FTS_SCHEMA_OK and os.path.isfile(self.db_path) and os.path.getsize(self.db_path) >= 4096:
+                return
             conn = self._connect(readonly=True)
             try:
                 tok = _detect_tokenizer(conn)
@@ -147,6 +154,9 @@ class BitacoraFTSIndex:
                     """
                 )
                 conn.commit()
+                if len(_FTS_SCHEMA_OK) >= 64:
+                    _FTS_SCHEMA_OK.clear()
+                _FTS_SCHEMA_OK.add(self.db_path)
             finally:
                 conn.close()
 
@@ -158,6 +168,12 @@ class BitacoraFTSIndex:
         size_str, mtime_str = str(st.st_size), str(st.st_mtime_ns)
 
         with self._lock:
+            mk = (self.db_path, vpath, size_str, mtime_str)
+            mhit = _FTS_IDX_MEMO.get(mk)
+            if mhit is not None and os.path.isfile(self.db_path) and os.path.getsize(self.db_path) >= 4096:
+                return {"rebuilt": False, "rule_count": mhit[0], "vault_sha256": mhit[1], "duration_ms": round((time.perf_counter_ns() - t0) / 1_000_000.0, 3)}
+            if self._last_ok is not None and self._last_ok[:3] == (vpath, size_str, mtime_str) and os.path.isfile(self.db_path):
+                return {"rebuilt": False, "rule_count": self._last_ok[3], "vault_sha256": self._last_ok[5], "duration_ms": round((time.perf_counter_ns() - t0) / 1_000_000.0, 3)}
             ro_conn = self._connect(readonly=True)
             try:
                 meta = dict(ro_conn.execute("SELECT key, value FROM vault_meta").fetchall())
@@ -168,10 +184,15 @@ class BitacoraFTSIndex:
                     and meta.get("vault_size") == size_str
                     and meta.get("vault_mtime_ns") == mtime_str
                 ):
+                    vsha = meta.get("vault_sha256", "")
+                    self._last_ok = (vpath, size_str, mtime_str, existing_count, st.st_size, vsha)
+                    if len(_FTS_IDX_MEMO) >= 64:
+                        _FTS_IDX_MEMO.clear()
+                    _FTS_IDX_MEMO[mk] = (existing_count, vsha)
                     return {
                         "rebuilt": False,
                         "rule_count": existing_count,
-                        "vault_sha256": meta.get("vault_sha256", ""),
+                        "vault_sha256": vsha,
                         "duration_ms": round((time.perf_counter_ns() - t0) / 1_000_000.0, 3),
                     }
             finally:
@@ -223,6 +244,10 @@ class BitacoraFTSIndex:
                     conn.rollback()
                     raise
 
+                self._last_ok = (vpath, size_str, mtime_str, len(rows), st.st_size, sha)
+                if len(_FTS_IDX_MEMO) >= 64:
+                    _FTS_IDX_MEMO.clear()
+                _FTS_IDX_MEMO[mk] = (len(rows), sha)
                 return {
                     "rebuilt": True,
                     "rule_count": len(rows),

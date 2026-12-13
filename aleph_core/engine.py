@@ -1014,15 +1014,16 @@ class AlephUniversalMCPServer:
         },
         {
             "name": "aleph_discover_or_invoke",
-            "description": "Meta-herramienta JIT Soberana (Progressive Disclosure): busca por BM25 ('discover'), inspecciona el JSON Schema completo ('describe'), invoca bajo demanda ('invoke') o audita visualmente en Chromium ('visual_audit').",
+            "description": "JIT Soberana: discover (BM25), describe, invoke, visual_audit (Chromium), omniscient_status u omniscient_query_pack.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["discover", "describe", "invoke", "visual_audit"], "default": "discover"},
-                    "query": {"type": "string", "description": "Consulta BM25 cuando action='discover'."},
-                    "target_tool": {"type": "string", "description": "Herramienta destino para 'describe'/'invoke'."},
-                    "arguments": {"type": "object", "description": "Argumentos JSON para target_tool o visual_audit."},
-                    "path_or_url": {"type": "string", "description": "Archivo HTML o URL para action='visual_audit'."},
+                    "action": {"type": "string", "enum": ["discover", "describe", "invoke", "visual_audit", "omniscient_status", "omniscient_query_pack"], "default": "discover"},
+                    "query": {"type": "string", "description": "Consulta discover u omniscient."},
+                    "target_tool": {"type": "string", "description": "Tool para describe/invoke."},
+                    "domain_slug": {"type": "string", "description": "Pack Omniscient."},
+                    "arguments": {"type": "object"},
+                    "path_or_url": {"type": "string"},
                     "top_k": {"type": "integer", "default": 8}
                 }
             }
@@ -1737,6 +1738,45 @@ class AlephUniversalMCPServer:
                 from aleph_core.visual.browser_auditor import audit_visual_target
                 raw_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
                 return {"status": "AUDITED", "action": "visual_audit", "result": audit_visual_target(path_or_url=str(args.get("path_or_url") or raw_args.get("path_or_url") or args.get("query") or "").strip(), html_content=raw_args.get("html_content"))}
+            elif action == "omniscient_status":
+                import json as _json
+                from pathlib import Path as _Path
+                from aleph_core.omniscient import get_omniscient_dir
+                from aleph_core.omniscient.research_security import check_supply_chain_hygiene
+                omn_dir = get_omniscient_dir()
+                pdir = os.environ.get("ALEPH_OMNISCIENT_PACKS_DIR", "").strip() or os.path.join(omn_dir, "packs")
+                tp = os.environ.get("ALEPH_OMNISCIENT_TASTE_PATH", "").strip() or os.path.join(omn_dir, "taste_profile.json")
+                packs = [d.name for d in sorted(os.scandir(pdir), key=lambda e: e.name) if d.is_dir(follow_symlinks=False) and os.path.isfile(os.path.join(d.path, "index.sqlite"))] if os.path.isdir(pdir) else []
+                t_clicks = 0
+                if os.path.isfile(tp):
+                    try:
+                        td = _json.loads(_Path(tp).read_text(encoding="utf-8"))
+                        cl = td.get("clicks") if isinstance(td, dict) else None
+                        pg = td.get("posterior_global") if isinstance(td, dict) and isinstance(td.get("posterior_global"), dict) else {}
+                        t_clicks = len(cl) if isinstance(cl, list) else int(pg.get("click_count") or 0)
+                    except (OSError, ValueError):
+                        t_clicks = 0
+                hyg = check_supply_chain_hygiene()
+                return {"ok": True, "action": "omniscient_status", "packs": packs, "packs_count": len(packs), "taste_clicks": t_clicks, "canary_present": os.path.isfile(os.path.join(omn_dir, "canaries", "canary_kronos01_v4.json")), "supply_chain_clean": bool(hyg.get("clean", False))}
+            elif action == "omniscient_query_pack":
+                from pathlib import Path as _Path
+                ra = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+                query = str(args.get("query") or ra.get("query") or "").strip()
+                if not query:
+                    return {"ok": False, "action": "omniscient_query_pack", "error": "query is required", "hits": [], "hits_count": 0}
+                slug = str(args.get("domain_slug") or ra.get("domain_slug") or "").strip() or None
+                try:
+                    lim = max(1, min(20, int(args.get("limit") or ra.get("limit") or 5)))
+                except (TypeError, ValueError):
+                    lim = 5
+                pdir = os.environ.get("ALEPH_OMNISCIENT_PACKS_DIR", "").strip() or None
+                if slug:
+                    from aleph_core.omniscient.research_security import OmniscientCampaignRunner
+                    hits = OmniscientCampaignRunner(str(getattr(self, "repo_root", None) or _Path(__file__).resolve().parent.parent), packs_root=pdir).query_domain_pack(slug, query, limit=lim)
+                else:
+                    from aleph_core.router.executive_preflight import _recall_omniscient_domain_packs
+                    hits = _recall_omniscient_domain_packs(query, packs_root=pdir, limit=lim)
+                return {"ok": True, "action": "omniscient_query_pack", "query": query, "domain_slug": slug, "hits": hits, "hits_count": len(hits)}
             elif action == "discover":
                 q = str(args.get("query", "")).strip()
                 try:

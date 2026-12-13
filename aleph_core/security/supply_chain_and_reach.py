@@ -18,7 +18,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 import urllib.request
 
@@ -27,6 +27,8 @@ from aleph_core.security.aegis_shield import AegisShield
 from aleph_core.state.event_log import redact_secrets_text
 
 _LOG = logging.getLogger(__name__)
+_BL_SHA_CACHE: Dict[str, Tuple[int, int, str]] = {}
+_SCAN_MEMO: Dict[Tuple[str, str], Tuple[int, int, Dict[str, Any]]] = {}
 
 _SCAN_EXTS = (".md", ".py", ".js", ".mjs", ".sh", ".ps1", ".json", ".yaml", ".yml")
 _SKIP_ASSET_EXTS = frozenset({
@@ -113,28 +115,26 @@ def detect_skillspector_backend() -> Dict[str, Any]:
     return {"available": False, "backend": "aegis_static_fallback", "cmd": []}
 
 
-def _prepare_multi_skill_scan_dir(skills_dir: str, tmp_root: str) -> str:
+def _prepare_multi_skill_scan_dir(skills_dir: str, tmp_root: str, only_skills: Optional[Sequence[str]] = None) -> str:
     """Genera vista ligera sin assets estaticos ni bundles > 64 KB para YARA/AST rapido (< 90 s)."""
-    base = Path(skills_dir)
-    dst_base = Path(tmp_root)
+    base, dst_base = Path(skills_dir), Path(tmp_root)
+    allowed = set(only_skills) if only_skills is not None else None
     for child in sorted(base.iterdir()):
-        if not child.is_dir():
+        if not child.is_dir() or (allowed is not None and child.name not in allowed):
             continue
         for root, dirs, files in os.walk(str(child)):
             dirs[:] = sorted(d for d in dirs if d not in _SKIP_STAGE_DIRS)
             for fn in sorted(files):
                 src = Path(root) / fn
-                ext = src.suffix.lower()
-                low = fn.lower()
+                ext, low = src.suffix.lower(), fn.lower()
                 if ext in _SKIP_ASSET_EXTS or low.endswith((".min.js", ".umd.js", ".bundle.js")):
                     continue
                 try:
                     sz = src.stat().st_size
-                except OSError:
+                except OSError as exc:
+                    _LOG.debug("Stage stat skipped (%s): %s", src, exc)
                     continue
-                if low != "skill.md" and sz > 65536:
-                    continue
-                if low != "skill.md" and ext not in (".py", ".sh", ".ps1", ".js", ".mjs"):
+                if low != "skill.md" and (sz > 65536 or ext not in (".py", ".sh", ".ps1", ".js", ".mjs")):
                     continue
                 out_f = dst_base / child.name / src.relative_to(child)
                 out_f.parent.mkdir(parents=True, exist_ok=True)
@@ -143,35 +143,41 @@ def _prepare_multi_skill_scan_dir(skills_dir: str, tmp_root: str) -> str:
 
 
 class SkillSpectorAuditor:
-    """Antivirus determinista + NVIDIA SkillSpector para skills locales."""
+    """Antivirus determinista + NVIDIA SkillSpector incremental por skill."""
 
     @staticmethod
     def detect_backend() -> Dict[str, Any]:
         return detect_skillspector_backend()
 
     @staticmethod
-    def compute_skills_dir_fingerprint(skills_dir: str) -> str:
-        root_abs = os.path.abspath(skills_dir)
+    def compute_single_skill_fingerprint(skill_dir: str) -> str:
+        root_abs = os.path.abspath(skill_dir)
         hasher = hashlib.sha256()
         if not os.path.isdir(root_abs):
             return hasher.hexdigest()
+        chunks: List[str] = []
 
-        def _walk_fast(cur_dir: str) -> None:
-            entries = sorted(os.scandir(cur_dir), key=lambda e: e.name)
-            for ent in entries:
+        def _walk_skill(cur_dir: str, prefix: str) -> None:
+            for ent in os.scandir(cur_dir):
+                nm = ent.name
                 if ent.is_dir(follow_symlinks=False):
-                    if ent.name not in (".git", "__pycache__", "node_modules", "assets"):
-                        _walk_fast(ent.path)
-                elif ent.is_file(follow_symlinks=False) and ent.name.lower().endswith(_SCAN_EXTS):
-                    rel = os.path.relpath(ent.path, root_abs).replace("\\", "/")
+                    if nm not in (".git", "__pycache__", "node_modules", "assets"):
+                        _walk_skill(ent.path, f"{prefix}{nm}/")
+                elif ent.is_file(follow_symlinks=False) and nm.lower().endswith(_SCAN_EXTS):
                     try:
                         st = ent.stat(follow_symlinks=False)
-                        hasher.update(f"{rel}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
-                    except OSError:
-                        continue
+                        chunks.append(f"{prefix}{nm}:{st.st_size}:{st.st_mtime_ns}\n")
+                    except OSError as exc:
+                        _LOG.debug("Skill file stat skipped (%s): %s", ent.path, exc)
 
-        _walk_fast(root_abs)
+        _walk_skill(root_abs, "")
+        chunks.sort()
+        hasher.update("".join(chunks).encode("utf-8"))
         return hasher.hexdigest()
+
+    @staticmethod
+    def compute_skills_dir_fingerprint(skills_dir: str) -> str:
+        return SkillSpectorAuditor.compute_single_skill_fingerprint(skills_dir)
 
     @staticmethod
     def _scan_skills_aegis_layer(skills_dir: str) -> List[Dict[str, Any]]:
@@ -189,17 +195,12 @@ class SkillSpectorAuditor:
                     if os.path.getsize(full) > 2_000_000:
                         continue
                     text = Path(full).read_text(encoding="utf-8", errors="replace")
-                except OSError:
+                except OSError as exc:
+                    _LOG.debug("Aegis skill file read skipped (%s): %s", full, exc)
                     continue
                 for rid, pat, msg in _AEGIS_SKILL_PATTERNS:
                     if pat.search(text):
-                        findings.append({
-                            "skill": skill_name,
-                            "file": rel,
-                            "severity": "CRITICAL",
-                            "rule_id": rid,
-                            "message": msg,
-                        })
+                        findings.append({"skill": skill_name, "file": rel, "severity": "CRITICAL", "rule_id": rid, "message": msg})
         return findings
 
     @classmethod
@@ -308,54 +309,169 @@ class SkillSpectorAuditor:
         }
 
     @classmethod
-    def scan_if_changed(
-        cls,
-        skills_dir: str,
-        cache_path: Optional[str] = None,
-        baseline_path: Optional[str] = None,
-        repo_root: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        rt_dir = get_runtime_dir(repo_root)
-        home_aleph = os.path.join(str(Path.home()), ".aleph")
-        global_skills = os.path.abspath(os.path.join(str(Path.home()), ".gemini", "config", "skills"))
-        abs_dir = os.path.abspath(skills_dir)
-        global_cache = os.path.join(home_aleph, "skillspector_global_cache.json")
-        rt_cache = os.path.join(rt_dir, "skillspector_cache.json")
-        cache_file = cache_path or (global_cache if abs_dir == global_skills else rt_cache)
-        default_bl = os.path.join(home_aleph, "skillspector_baseline.yaml")
-        bl_path = baseline_path if baseline_path is not None else (default_bl if os.path.isfile(default_bl) else None)
-        fp = cls.compute_skills_dir_fingerprint(abs_dir)
-        be_avail = bool(detect_skillspector_backend().get("available"))
+    def _scan_dirty_skills_batch(
+        cls, abs_dir: str, dirty_skills: Sequence[str], baseline_path: Optional[str] = None, timeout_sec: float = 180.0
+    ) -> Tuple[Dict[str, Dict[str, Any]], str, bool]:
+        dl = list(dirty_skills)
+        aegis = {sk: [{**it, "skill": sk} for it in cls._scan_skills_aegis_layer(os.path.join(abs_dir, sk))] for sk in dl}
+        be = detect_skillspector_backend()
+        used_be, had_fb, bl_fps = str(be.get("backend", "aegis_static_fallback")), False, _load_baseline_fingerprints(baseline_path)
+        scrit: Dict[str, List[Dict[str, Any]]] = {sk: [] for sk in dl}
+        shigh: Dict[str, List[Dict[str, Any]]] = {sk: [] for sk in dl}
+        srisk, sraw = {sk: 0 for sk in dl}, {sk: 0 for sk in dl}
 
-        candidates = [cache_file] if cache_path else [global_cache, rt_cache]
-        for cand in candidates:
+        if be.get("available") and dl:
+            cmd_b, sto = list(be.get("cmd", [])), max(45.0, min(timeout_sec, 30.0 + 6.0 * float(len(dl))))
+            with tempfile.TemporaryDirectory(prefix="aleph_ss_inc_") as tmp:
+                targ = _prepare_multi_skill_scan_dir(abs_dir, tmp, only_skills=dl)
+                ta = _win_to_wsl_path(targ) if used_be == "skillspector_wsl2" else targ
+                ex = ["--recursive", "--max-skills", str(max(16, len(dl) + 4))]
+                try:
+                    cmd = [*cmd_b, f"export PATH=$HOME/.local/bin:$PATH && {' '.join(['skillspector', 'scan', f'\"{ta}\"', *ex, '--no-llm', '--format', 'json'])}"] if used_be == "skillspector_wsl2" else [*cmd_b, "scan", ta, *ex, "--no-llm", "--format", "json"]
+                    out = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=sto, shell=False).stdout or ""
+                    idx = out.find("{")
+                    if idx >= 0:
+                        parsed = json.loads(out[idx:])
+                        for obj in (parsed.get("skills") if isinstance(parsed.get("skills"), list) else [parsed]):
+                            if not isinstance(obj, dict):
+                                continue
+                            rel = str(obj.get("path") or "").replace("\\", "/").strip("/")
+                            nm = rel.split("/")[0] if rel else ""
+                            if nm not in scrit:
+                                cand = str(obj.get("name") or (obj.get("skill") or {}).get("name") or "")
+                                nm = cand if cand in scrit else ""
+                            if not nm:
+                                continue
+                            srisk[nm] = max(srisk[nm], int(obj.get("risk_score") or (obj.get("risk_assessment") or {}).get("score") or 0))
+                            iss_l = obj.get("issues") if isinstance(obj.get("issues"), list) else obj.get("findings", [])
+                            if not isinstance(iss_l, list):
+                                continue
+                            for iss in iss_l:
+                                if not isinstance(iss, dict):
+                                    continue
+                                sraw[nm] += 1
+                                fp = str(iss.get("match_fingerprint") or "").lower()
+                                if fp and fp in bl_fps:
+                                    continue
+                                sev = str(iss.get("severity") or "").upper()
+                                loc = iss.get("location") if isinstance(iss.get("location"), dict) else {}
+                                item = {"skill": nm, "file": str(loc.get("file") or iss.get("file") or ""), "severity": sev, "rule_id": str(iss.get("id") or iss.get("rule_id") or ""), "message": str(iss.get("finding") or iss.get("explanation") or iss.get("pattern") or "")[:160]}
+                                (scrit if sev == "CRITICAL" else shigh if sev == "HIGH" else []).append(item)
+                except Exception as exc:
+                    _LOG.warning("SkillSpector incremental fallback to Aegis: %s", exc)
+                    used_be, had_fb = "aegis_static_fallback", True
+
+        now = datetime.now(timezone.utc).isoformat()
+        res = {sk: {"passed": not (aegis[sk] or scrit[sk]), "max_risk_score": srisk[sk], "critical_count": len(aegis[sk]) + len(scrit[sk]), "high_count": len(shigh[sk]), "raw_findings_count": sraw[sk], "critical_findings": [*aegis[sk], *scrit[sk]][:20], "high_findings": shigh[sk][:20], "backend": used_be, "scanned_at_utc": now} for sk in dl}
+        return res, used_be, had_fb
+
+    @classmethod
+    def scan_if_changed(
+        cls, skills_dir: str, cache_path: Optional[str] = None, baseline_path: Optional[str] = None, repo_root: Optional[str] = None, timeout_sec: float = 180.0
+    ) -> Dict[str, Any]:
+        t0, abs_dir = time.perf_counter(), os.path.abspath(skills_dir)
+        if not os.path.isdir(abs_dir):
+            return cls.scan_skills_directory(abs_dir, baseline_path=baseline_path)
+
+        ha = os.path.join(str(Path.home()), ".aleph")
+        gs = os.path.abspath(os.path.join(str(Path.home()), ".gemini", "config", "skills"))
+        gc, rc = os.path.join(ha, "skillspector_global_cache.json"), os.path.join(get_runtime_dir(repo_root), "skillspector_cache.json")
+        cf = cache_path or (gc if abs_dir == gs else rc)
+        dbl = os.path.join(ha, "skillspector_baseline.yaml")
+        blp = baseline_path if baseline_path is not None else (dbl if os.path.isfile(dbl) else None)
+        bsha = ""
+        if blp and os.path.isfile(blp):
+            bst = os.stat(blp)
+            cached_bl = _BL_SHA_CACHE.get(blp)
+            if cached_bl is not None and cached_bl[0] == bst.st_mtime_ns and cached_bl[1] == bst.st_size:
+                bsha = cached_bl[2]
+            else:
+                bsha = hashlib.sha256(Path(blp).read_bytes()).hexdigest()
+                if len(_BL_SHA_CACHE) >= 16:
+                    _BL_SHA_CACHE.clear()
+                _BL_SHA_CACHE[blp] = (int(bst.st_mtime_ns), int(bst.st_size), bsha)
+
+        names = sorted(e.name for e in os.scandir(abs_dir) if e.is_dir(follow_symlinks=False) and not e.name.startswith(".") and e.name not in ("__pycache__", "node_modules"))
+        fps = {n: cls.compute_single_skill_fingerprint(os.path.join(abs_dir, n)) for n in names}
+        gfp = hashlib.sha256("\n".join(f"{n}:{fps[n]}" for n in names).encode("utf-8")).hexdigest()
+        bea_cache: Optional[bool] = None
+
+        def _bea() -> bool:
+            nonlocal bea_cache
+            if bea_cache is None:
+                bea_cache = bool(detect_skillspector_backend().get("available"))
+            return bea_cache
+
+        prev: Optional[Dict[str, Any]] = None
+        for cand in ([cf] if cache_path else [gc, rc]):
             if not os.path.isfile(cand):
                 continue
             try:
-                cached = json.loads(Path(cand).read_text(encoding="utf-8"))
-                if (
-                    isinstance(cached, dict)
-                    and cached.get("fingerprint") == fp
-                    and cached.get("skills_dir") == abs_dir
-                    and not (be_avail and cached.get("backend") == "aegis_static_fallback")
-                ):
-                    return {**cached, "cached": True}
+                cst = os.stat(cand)
+                mk = (os.path.abspath(cand), abs_dir)
+                mc = _SCAN_MEMO.get(mk)
+                if mc is not None and mc[0] == cst.st_mtime_ns and mc[1] == cst.st_size:
+                    cd = mc[2]
+                else:
+                    cd = json.loads(Path(cand).read_text(encoding="utf-8"))
+                    if isinstance(cd, dict):
+                        _SCAN_MEMO[mk] = (int(cst.st_mtime_ns), int(cst.st_size), cd)
+                if isinstance(cd, dict) and cd.get("schema_version") == 2 and cd.get("skills_dir") == abs_dir and cd.get("baseline_sha256") == bsha:
+                    prev = cd
+                    cs = cd.get("summary")
+                    if isinstance(cs, dict) and cd.get("fingerprint") == gfp and (cs.get("backend") != "aegis_static_fallback" or not _bea()):
+                        return {**cs, "cached": True, "incremental_rescanned": [], "incremental_cached_count": len(names)}
+                    break
             except Exception as exc:
                 _LOG.debug("Cache read ignored cleanly: %s", exc)
 
-        res = cls.scan_skills_directory(abs_dir, baseline_path=bl_path)
-        payload = {**res, "fingerprint": fp, "cached": False, "scanned_at_utc": datetime.now(timezone.utc).isoformat()}
-        if not (be_avail and res.get("backend") == "aegis_static_fallback"):
-            targets = [cache_file] if cache_path else ([global_cache, rt_cache] if abs_dir == global_skills else [rt_cache])
-            for target_p in targets:
+        ps = prev.get("skills") if (prev and isinstance(prev.get("skills"), dict)) else {}
+        act: Dict[str, Dict[str, Any]] = {}
+        dirty: List[str] = []
+        for sk in names:
+            old = ps.get(sk) if isinstance(ps, dict) else None
+            if isinstance(old, dict) and old.get("fingerprint") == fps[sk] and (old.get("backend") != "aegis_static_fallback" or not _bea()):
+                act[sk] = dict(old)
+            else:
+                dirty.append(sk)
+
+        bea = _bea()
+        ube, hfb = ("skillspector_win" if bea else "aegis_static_fallback"), False
+        if dirty:
+            dr, ube, hfb = cls._scan_dirty_skills_batch(abs_dir, dirty, baseline_path=blp, timeout_sec=timeout_sec)
+            for sk in dirty:
+                act[sk] = {**dr[sk], "fingerprint": fps[sk]}
+        elif act:
+            ube = next((str(act[k].get("backend") or "") for k in act if act[k].get("backend")), ube)
+
+        crits = [c for sk in names for c in (act[sk].get("critical_findings") or [])]
+        highs = [h for sk in names for h in (act[sk].get("high_findings") or [])]
+        summary = {
+            "passed": not crits, "backend": ube, "skills_dir": abs_dir, "skills_scanned": len(names),
+            "max_risk_score": max((int(act[sk].get("max_risk_score") or 0) for sk in names), default=0),
+            "critical_count": len(crits), "high_count": len(highs),
+            "raw_findings_count": sum(int(act[sk].get("raw_findings_count") or 0) for sk in names),
+            "critical_findings": crits[:20], "high_findings": highs[:20],
+            "duration_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "fingerprint": gfp, "baseline_sha256": bsha, "cached": False,
+            "incremental_rescanned": dirty, "incremental_cached_count": len(names) - len(dirty),
+            "scanned_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        doc = {"schema_version": 2, "skills_dir": abs_dir, "fingerprint": gfp, "baseline_sha256": bsha, "skills": act, "summary": summary}
+        if not (bea and hfb):
+            for tp in ([cf] if cache_path else ([gc, rc] if abs_dir == gs else [rc])):
                 try:
-                    os.makedirs(os.path.dirname(os.path.abspath(target_p)), exist_ok=True)
-                    tmp_f = f"{target_p}.{os.getpid()}.tmp"
-                    Path(tmp_f).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-                    os.replace(tmp_f, target_p)
+                    os.makedirs(os.path.dirname(os.path.abspath(tp)), exist_ok=True)
+                    tf = f"{tp}.{os.getpid()}.tmp"
+                    Path(tf).write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tf, tp)
+                    tst = os.stat(tp)
+                    if len(_SCAN_MEMO) >= 16:
+                        _SCAN_MEMO.clear()
+                    _SCAN_MEMO[(os.path.abspath(tp), abs_dir)] = (int(tst.st_mtime_ns), int(tst.st_size), doc)
                 except OSError as exc:
-                    _LOG.debug("Cache persist skipped cleanly: %s", exc)
-        return payload
+                    _LOG.debug("Cache persist skipped: %s", exc)
+        return summary
 
 
 def detect_agent_reach_backend() -> Dict[str, Any]:
@@ -375,7 +491,8 @@ def detect_agent_reach_backend() -> Dict[str, Any]:
 def _is_safe_public_url(url: str, allow_local_for_test: bool = False) -> bool:
     try:
         parsed = urllib.parse.urlparse(str(url or "").strip())
-    except Exception:
+    except Exception as exc:
+        _LOG.debug("URL parse blocked: %s", exc)
         return False
     if parsed.scheme.lower() not in ("http", "https"):
         return False

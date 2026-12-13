@@ -16,34 +16,41 @@ BASE_DIR = Path(__file__).resolve().parent
 PACKAGE_DATA_DIR = BASE_DIR / "data"
 
 
-def get_runtime_dir(repo_root: Optional[str] = None) -> str:
-    """Resuelve el directorio de runtime escribible (--read-only / Windows / Linux safe).
+_RUNTIME_DIR_CACHE: dict = {}
 
-    Orden:
-    1) ALEPH_RUNTIME_DIR (env)
-    2) <repo_root>/.aleph/runtime si es realmente escribible
-    3) tempfile.gettempdir()/aleph_runtime
-    """
+
+def get_runtime_dir(repo_root: Optional[str] = None) -> str:
+    """Resuelve el directorio de runtime escribible (--read-only / Windows / Linux safe)."""
     env_dir = (os.environ.get("ALEPH_RUNTIME_DIR") or "").strip()
     if env_dir:
         resolved = os.path.abspath(env_dir)
+        if _RUNTIME_DIR_CACHE.get(("env", resolved)) == resolved and os.path.isdir(resolved):
+            return resolved
         os.makedirs(resolved, exist_ok=True)
+        _RUNTIME_DIR_CACHE[("env", resolved)] = resolved
         return resolved
 
-    root = Path(repo_root).resolve() if repo_root else BASE_DIR.parent.resolve()
-    candidate = root / ".aleph" / "runtime"
+    root_str = os.path.abspath(repo_root) if repo_root else str(BASE_DIR.parent.resolve())
+    cached = _RUNTIME_DIR_CACHE.get(("repo", root_str))
+    if isinstance(cached, str) and os.path.isdir(cached):
+        return cached
+
+    candidate = Path(root_str) / ".aleph" / "runtime"
     try:
         candidate.mkdir(parents=True, exist_ok=True)
         probe = candidate / f".write_probe_{os.getpid()}"
         with open(probe, "wb") as fh:
             fh.write(b"1")
         probe.unlink()
-        return str(candidate)
+        res = str(candidate)
+        _RUNTIME_DIR_CACHE[("repo", root_str)] = res
+        return res
     except OSError as exc:
         _LOG.debug("Repo runtime dir %s read-only (%s), falling back to tempdir", candidate, exc)
 
     fallback = os.path.join(tempfile.gettempdir(), "aleph_runtime")
     os.makedirs(fallback, exist_ok=True)
+    _RUNTIME_DIR_CACHE[("repo", root_str)] = fallback
     return fallback
 
 

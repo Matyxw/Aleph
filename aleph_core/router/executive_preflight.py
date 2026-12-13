@@ -116,22 +116,31 @@ def _scan_context_and_oos(root_path: Path, prompt_tokens: set) -> Tuple[List[str
     ctx_hits: List[str] = []
     oos_hits: List[str] = []
 
-    def _match_bullets(file_path: Path, max_hits: int = 3) -> List[str]:
+    def _read_lines_cached(file_path: Path) -> List[str]:
         if not file_path.is_file():
             return []
-        scored: List[Tuple[int, str]] = []
+        fp_str = str(file_path)
+        sig = _ep_file_sig(fp_str)
+        ckey = f"ctxtxt:{fp_str}"
+        ce = _EP_DB_ROWS_CACHE.get(ckey)
+        if ce is not None and ce[0] == (sig, None):
+            return [x["s"] for x in ce[1]]
         try:
-            for line in file_path.read_text(encoding="utf-8").splitlines():
-                st = line.strip()
-                if not st or st.startswith("#"):
-                    continue
-                ltoks = _tokenize(st)
-                overlap = len(prompt_tokens & ltoks)
-                if overlap > 0:
-                    scored.append((overlap, st.lstrip("- ").strip()[:110]))
+            lines_ok = [ln.strip() for ln in file_path.read_text(encoding="utf-8").splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+            if len(_EP_DB_ROWS_CACHE) >= 128:
+                _EP_DB_ROWS_CACHE.clear()
+            _EP_DB_ROWS_CACHE[ckey] = ((sig, None), [{"s": s} for s in lines_ok])
+            return lines_ok
         except OSError as exc:
             _LOG.debug("Context/OOS scan skipped for %s: %s", file_path, exc)
             return []
+
+    def _match_bullets(file_path: Path, max_hits: int = 3) -> List[str]:
+        scored: List[Tuple[int, str]] = []
+        for st in _read_lines_cached(file_path):
+            overlap = len(prompt_tokens & _tokenize(st))
+            if overlap > 0:
+                scored.append((overlap, st.lstrip("- ").strip()[:110]))
         scored.sort(key=lambda x: (-x[0], x[1]))
         return [txt for _, txt in scored[:max_hits]]
 
@@ -191,7 +200,15 @@ def _load_candidate_rules(root_path: Path, prompt_lower: str = "", limit: int = 
                 domain_hint = "verific"
             elif any(k in prompt_lower for k in ("css", "html", "react", "ui")):
                 domain_hint = "ui"
-            hits = fts.search(prompt_lower or "verificacion formal z3 seguridad", limit=max(limit, 5), domain_hint=domain_hint)
+            q_key = f"r:{fts.db_path}:{domain_hint or ''}:{prompt_lower[:80]}"
+            q_hit = _EP_DB_ROWS_CACHE.get(q_key)
+            if q_hit is not None and q_hit[0] == fts_sig:
+                hits = q_hit[1]
+            else:
+                hits = fts.search(prompt_lower or "verificacion formal z3 seguridad", limit=max(limit, 5), domain_hint=domain_hint)
+                if len(_EP_DB_ROWS_CACHE) >= 128:
+                    _EP_DB_ROWS_CACHE.clear()
+                _EP_DB_ROWS_CACHE[q_key] = (fts_sig, hits)
             for h in hits:
                 rid = str(h.get("rule_id", ""))
                 collected[rid] = {
@@ -327,6 +344,110 @@ def _select_jit_tools(
     return selected[:4], bm25_hint
 
 
+_TASTE_AXES: Tuple[str, ...] = (
+    "wcag_contrast", "apca_contrast", "grid_discipline", "measure_rhythm",
+    "gestalt_spacing", "token_consistency", "asymmetry", "glare_restraint",
+    "ethical_clarity", "spectral_balance", "motion_snappiness", "cognitive_density",
+)
+_PACK_STOP = frozenset({"and", "or", "not", "near", "the", "for", "with", "del", "las", "los", "una", "uno"})
+
+
+def _recall_sovereign_taste(design_mode: Optional[str], taste_path: Optional[str] = None, min_clicks: int = 3) -> Dict[str, Any]:
+    """Lee gusto soberano read-only (stdlib pura, 0 import de numpy)."""
+    path = taste_path or os.environ.get("ALEPH_OMNISCIENT_TASTE_PATH", "").strip() or os.path.join(os.path.expanduser("~"), ".aleph", "omniscient", "taste_profile.json")
+    if not os.path.isfile(path):
+        return {}
+    sig = _ep_file_sig(path)
+    t_key = f"taste:{path}:{design_mode or 'GLOBAL'}:{min_clicks}"
+    tc = _EP_DB_ROWS_CACHE.get(t_key)
+    if tc is not None and tc[0][0] == sig and tc[1]:
+        return dict(tc[1][0])
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        _LOG.debug("Taste read skipped (%s): %s", path, exc)
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    clicks = data.get("clicks")
+    pg = data.get("posterior_global") if isinstance(data.get("posterior_global"), dict) else {}
+    n_clicks = len(clicks) if isinstance(clicks, list) else int(pg.get("click_count") or pg.get("n_clicks") or 0)
+    if n_clicks < int(min_clicks):
+        cold = {"active": False, "n_clicks": n_clicks}
+        _EP_DB_ROWS_CACHE[t_key] = ((sig, None), [cold])
+        return cold
+    used_ctx, mu_raw = "GLOBAL", pg.get("mu")
+    ctx_map = data.get("context_posteriors")
+    if design_mode and isinstance(ctx_map, dict) and isinstance(ctx_map.get(design_mode), dict):
+        cmu = ctx_map[design_mode].get("mu")
+        if isinstance(cmu, list) and len(cmu) >= len(_TASTE_AXES):
+            mu_raw, used_ctx = cmu, str(design_mode)
+    if not isinstance(mu_raw, list) or not mu_raw:
+        return {"active": False, "n_clicks": n_clicks}
+    pos = sorted(((float(mu_raw[i]), ax) for i, ax in enumerate(_TASTE_AXES) if i < len(mu_raw) and float(mu_raw[i]) > 0.15), key=lambda it: (-it[0], it[1]))
+    neg = sorted(((float(mu_raw[i]), ax) for i, ax in enumerate(_TASTE_AXES) if i < len(mu_raw) and float(mu_raw[i]) < -0.15), key=lambda it: (it[0], it[1]))
+    top_pos, avoid = [a for _, a in pos[:2]], [a for _, a in neg[:1]]
+    parts = (["prefer " + ",".join(top_pos)] if top_pos else []) + (["avoid " + avoid[0]] if avoid else [])
+    hint = " ".join(("; ".join(parts) if parts else f"{used_ctx} calibrated ({n_clicks} clicks)").split()[:14])
+    res = {"active": True, "n_clicks": n_clicks, "context": used_ctx, "top_preferences": top_pos, "avoid": avoid, "brief_hint": hint}
+    if len(_EP_DB_ROWS_CACHE) >= 32:
+        _EP_DB_ROWS_CACHE.clear()
+    _EP_DB_ROWS_CACHE[t_key] = ((sig, None), [res])
+    return dict(res)
+
+
+def _recall_omniscient_domain_packs(prompt: str, packs_root: Optional[str] = None, limit: int = 2) -> List[Dict[str, Any]]:
+    """Consulta Domain Mastery Packs via ?immutable=1 sin escribir en disco."""
+    root = packs_root or os.environ.get("ALEPH_OMNISCIENT_PACKS_DIR", "").strip() or os.path.join(os.path.expanduser("~"), ".aleph", "omniscient", "packs")
+    if not os.path.isdir(root):
+        return []
+    toks: List[str] = []
+    for tok in re.findall(r"[0-9A-Za-z_]{2,}", str(prompt or "").lower()):
+        if tok not in _PACK_STOP and tok not in toks:
+            toks.append(tok)
+        if len(toks) >= 8:
+            break
+    if not toks:
+        return []
+    expr = " OR ".join(f'"{t}"' for t in toks)
+    try:
+        subdirs = sorted(d.name for d in os.scandir(root) if d.is_dir(follow_symlinks=False))[:20]
+    except OSError as exc:
+        _LOG.debug("Packs scan skipped (%s): %s", root, exc)
+        return []
+    combined: List[Tuple[float, Dict[str, Any]]] = []
+    for slug in subdirs:
+        dbp = os.path.join(root, slug, "index.sqlite")
+        if not os.path.isfile(dbp):
+            continue
+        p_sig, p_key = (_ep_file_sig(dbp), None), f"pack:{dbp}:{expr}"
+        pc = _EP_DB_ROWS_CACHE.get(p_key)
+        if pc is not None and pc[0] == p_sig:
+            combined.extend((float(d.get("score", 0.0)), dict(d)) for d in pc[1])
+            continue
+        conn: Optional[sqlite3.Connection] = None
+        slug_hits: List[Dict[str, Any]] = []
+        try:
+            conn = sqlite3.connect(Path(dbp).resolve().as_uri() + "?immutable=1", uri=True, timeout=0.5)
+            for r in conn.execute("SELECT doc_id, url, tier, substr(body, 1, 140), bm25(pack_fts) FROM pack_fts WHERE pack_fts MATCH ? ORDER BY bm25(pack_fts) ASC LIMIT 2", (expr,)).fetchall():
+                hd = {"domain_slug": slug, "doc_id": str(r[0]), "url": str(r[1]), "tier": int(r[2]), "snippet": " ".join(str(r[3] or "").split())[:140], "score": round(float(r[4]), 4)}
+                slug_hits.append(hd)
+                combined.append((float(r[4]), dict(hd)))
+            if len(_EP_DB_ROWS_CACHE) >= 32:
+                _EP_DB_ROWS_CACHE.clear()
+            _EP_DB_ROWS_CACHE[p_key] = (p_sig, slug_hits)
+        except Exception as exc:
+            _LOG.debug("Pack FTS skipped (%s): %s", slug, exc)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception as close_exc:
+                    _LOG.debug("Pack SQLite close skipped: %s", close_exc)
+    combined.sort(key=lambda item: (item[0], item[1]["domain_slug"], item[1]["doc_id"]))
+    return [item[1] for item in combined[: max(1, int(limit))]]
+
+
 def _recall_promoted_instincts(
     prompt_tokens: List[str],
     root_path: Path,
@@ -361,14 +482,15 @@ def _recall_promoted_instincts(
                 """
             ).fetchall()
             rows_dicts = [dict(r) for r in rows]
-        except Exception:
+        except Exception as exc:
+            _LOG.debug("Instincts recall skipped: %s", exc)
             return []
         finally:
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    _LOG.debug("Instincts SQLite close skipped: %s", close_exc)
         if len(_EP_DB_ROWS_CACHE) >= 32:
             _EP_DB_ROWS_CACHE.clear()
         _EP_DB_ROWS_CACHE[cache_key] = (sig, rows_dicts)
@@ -464,14 +586,15 @@ def _recall_bitemporal_facts(
                 """
             ).fetchall()
             rows_dicts = [dict(r) for r in rows]
-        except Exception:
+        except Exception as exc:
+            _LOG.debug("Bitemporal facts recall skipped: %s", exc)
             return []
         finally:
             if conn is not None:
                 try:
                     conn.close()
-                except Exception:
-                    pass
+                except Exception as close_exc:
+                    _LOG.debug("Facts SQLite close skipped: %s", close_exc)
         if len(_EP_DB_ROWS_CACHE) >= 32:
             _EP_DB_ROWS_CACHE.clear()
         _EP_DB_ROWS_CACHE[cache_key] = (sig, rows_dicts)
@@ -532,7 +655,8 @@ def _recall_git_cochange_hints(
             c for c in rep.get("coupled_files", [])
             if float(c.get("p_given_target", 0.0)) >= 0.40
         ]
-    except Exception:
+    except Exception as exc:
+        _LOG.debug("Cochange recall skipped: %s", exc)
         coupled = []
 
     if len(_COCHANGE_HEAD_CACHE) >= 128:
@@ -641,6 +765,8 @@ class ExecutivePreflight:
         cochange_coupled_files = _recall_git_cochange_hints(root_path, files, top_k=3)
         context_glossary_hits, out_of_scope_constraints = _scan_context_and_oos(root_path, prompt_tokens)
         spec_workflow_mode = _classify_spec_workflow(prompt_lower, files)
+        taste_info: Dict[str, Any] = _recall_sovereign_taste(design_mode) if is_design_turn else {}
+        pack_hits = _recall_omniscient_domain_packs(safe_prompt, limit=2)
 
         rule_tags = "; ".join(
             f"{r.get('rule_id')}: {_clean_word_truncate(str(r.get('directive', '')), 48)}" for r in recalled_rules
@@ -653,6 +779,12 @@ class ExecutivePreflight:
             f"[JIT-TOOLS] {tools_csv}{discover_note}",
             f"[BITACORA-TOP3] {rule_tags}",
         ]
+        if taste_info.get("active") and taste_info.get("brief_hint"):
+            brief_lines.append(f"[TASTE] {taste_info['brief_hint']}")
+        if pack_hits:
+            top_pk = pack_hits[0]
+            pk_snip = _clean_word_truncate(str(top_pk.get("snippet", "")), 56)
+            brief_lines.append(f"[PACK] {top_pk.get('domain_slug', '')}: {pk_snip}")
         if promoted_instincts_recalled:
             top_inst = promoted_instincts_recalled[0]
             inst_snip = _clean_word_truncate(str(top_inst.get("rule_text", "")), 64)
@@ -717,6 +849,8 @@ class ExecutivePreflight:
             "is_design_turn": is_design_turn,
             "design_mode": design_mode,
             "design_stack_hint": design_stack_hint,
+            "sovereign_taste_recalled": taste_info,
+            "omniscient_pack_hits": pack_hits,
             "executive_brief": executive_brief,
             "executive_brief_bpe_tokens": bpe_tokens,
             "bm25_discover_pattern": bm25_hint,
