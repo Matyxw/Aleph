@@ -175,13 +175,12 @@ class SovereignTaskGraph:
                     raise BeadNotFoundError(f"Dependency bead not found: {d}")
 
             now_iso = _utc_now().isoformat()
-            salt = 0
-            while True:
+            cand_id = ""
+            for salt in range(100000):
                 digest = hashlib.sha256(f"{clean_title}:{kind}:{now_iso}:{salt}".encode("utf-8")).hexdigest()[:6]
                 cand_id = f"bd-{digest}"
                 if cand_id not in recs:
                     break
-                salt += 1
 
             bead: Dict[str, Any] = {
                 "id": cand_id,

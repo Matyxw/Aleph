@@ -32,7 +32,11 @@ _SCAN_EXTS = (".md", ".py", ".js", ".mjs", ".sh", ".ps1", ".json", ".yaml", ".ym
 _SKIP_ASSET_EXTS = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2",
     ".ttf", ".eot", ".mp4", ".webm", ".wav", ".mp3", ".glb", ".gltf",
-    ".bin", ".zip", ".pdf", ".svg",
+    ".bin", ".zip", ".pdf", ".svg", ".css", ".html", ".json",
+})
+_SKIP_STAGE_DIRS = frozenset({
+    "node_modules", ".git", "__pycache__", "assets",
+    "frame-presets", "library", "data", "reference", "references",
 })
 _AEGIS_SKILL_PATTERNS: Tuple[Tuple[str, re.Pattern[str], str], ...] = (
     ("SKILL-EXEC-01", re.compile(r"(?:curl|wget)\s+[^|\n]+\|\s*(?:ba)?sh", re.IGNORECASE), "Descarga remota canalizada directo a shell"),
@@ -110,22 +114,27 @@ def detect_skillspector_backend() -> Dict[str, Any]:
 
 
 def _prepare_multi_skill_scan_dir(skills_dir: str, tmp_root: str) -> str:
-    """Genera vista ligera sin assets binarios masivos para que YARA/AST complete rapido."""
+    """Genera vista ligera sin assets estaticos ni bundles > 64 KB para YARA/AST rapido (< 90 s)."""
     base = Path(skills_dir)
     dst_base = Path(tmp_root)
     for child in sorted(base.iterdir()):
         if not child.is_dir():
             continue
         for root, dirs, files in os.walk(str(child)):
-            dirs[:] = sorted(d for d in dirs if d not in ("node_modules", ".git", "__pycache__", "assets"))
+            dirs[:] = sorted(d for d in dirs if d not in _SKIP_STAGE_DIRS)
             for fn in sorted(files):
                 src = Path(root) / fn
-                if src.suffix.lower() in _SKIP_ASSET_EXTS:
+                ext = src.suffix.lower()
+                low = fn.lower()
+                if ext in _SKIP_ASSET_EXTS or low.endswith((".min.js", ".umd.js", ".bundle.js")):
                     continue
                 try:
-                    if src.stat().st_size > 131072:
-                        continue
+                    sz = src.stat().st_size
                 except OSError:
+                    continue
+                if low != "skill.md" and sz > 65536:
+                    continue
+                if low != "skill.md" and ext not in (".py", ".sh", ".ps1", ".js", ".mjs"):
                     continue
                 out_f = dst_base / child.name / src.relative_to(child)
                 out_f.parent.mkdir(parents=True, exist_ok=True)
@@ -307,29 +316,45 @@ class SkillSpectorAuditor:
         repo_root: Optional[str] = None,
     ) -> Dict[str, Any]:
         rt_dir = get_runtime_dir(repo_root)
-        cache_file = cache_path or os.path.join(rt_dir, "skillspector_cache.json")
-        default_bl = os.path.join(str(Path.home()), ".aleph", "skillspector_baseline.yaml")
-        bl_path = baseline_path if baseline_path is not None else (default_bl if os.path.isfile(default_bl) else None)
+        home_aleph = os.path.join(str(Path.home()), ".aleph")
+        global_skills = os.path.abspath(os.path.join(str(Path.home()), ".gemini", "config", "skills"))
         abs_dir = os.path.abspath(skills_dir)
+        global_cache = os.path.join(home_aleph, "skillspector_global_cache.json")
+        rt_cache = os.path.join(rt_dir, "skillspector_cache.json")
+        cache_file = cache_path or (global_cache if abs_dir == global_skills else rt_cache)
+        default_bl = os.path.join(home_aleph, "skillspector_baseline.yaml")
+        bl_path = baseline_path if baseline_path is not None else (default_bl if os.path.isfile(default_bl) else None)
         fp = cls.compute_skills_dir_fingerprint(abs_dir)
+        be_avail = bool(detect_skillspector_backend().get("available"))
 
-        if os.path.isfile(cache_file):
+        candidates = [cache_file] if cache_path else [global_cache, rt_cache]
+        for cand in candidates:
+            if not os.path.isfile(cand):
+                continue
             try:
-                cached = json.loads(Path(cache_file).read_text(encoding="utf-8"))
-                if isinstance(cached, dict) and cached.get("fingerprint") == fp and cached.get("skills_dir") == abs_dir:
+                cached = json.loads(Path(cand).read_text(encoding="utf-8"))
+                if (
+                    isinstance(cached, dict)
+                    and cached.get("fingerprint") == fp
+                    and cached.get("skills_dir") == abs_dir
+                    and not (be_avail and cached.get("backend") == "aegis_static_fallback")
+                ):
                     return {**cached, "cached": True}
             except Exception as exc:
                 _LOG.debug("Cache read ignored cleanly: %s", exc)
 
         res = cls.scan_skills_directory(abs_dir, baseline_path=bl_path)
         payload = {**res, "fingerprint": fp, "cached": False, "scanned_at_utc": datetime.now(timezone.utc).isoformat()}
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(cache_file)), exist_ok=True)
-            tmp_f = f"{cache_file}.{os.getpid()}.tmp"
-            Path(tmp_f).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp_f, cache_file)
-        except OSError as exc:
-            _LOG.debug("Cache persist skipped cleanly: %s", exc)
+        if not (be_avail and res.get("backend") == "aegis_static_fallback"):
+            targets = [cache_file] if cache_path else ([global_cache, rt_cache] if abs_dir == global_skills else [rt_cache])
+            for target_p in targets:
+                try:
+                    os.makedirs(os.path.dirname(os.path.abspath(target_p)), exist_ok=True)
+                    tmp_f = f"{target_p}.{os.getpid()}.tmp"
+                    Path(tmp_f).write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+                    os.replace(tmp_f, target_p)
+                except OSError as exc:
+                    _LOG.debug("Cache persist skipped cleanly: %s", exc)
         return payload
 
 

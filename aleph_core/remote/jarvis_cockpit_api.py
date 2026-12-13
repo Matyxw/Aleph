@@ -43,6 +43,16 @@ _LOG = logging.getLogger(__name__)
 _WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]")
 _HA_ALLOWED_DOMAINS = frozenset({"light", "switch", "scene", "climate", "cover", "lock", "script"})
 _HA_PHYSICAL_DOMAINS = frozenset({"cover", "lock"})
+_TASTE_ARCHETYPES: Tuple[Dict[str, Any], ...] = (
+    {"id": "obsidian_signal", "label": "Obsidian Signal", "palette": ["#0F172A", "#E2E8F0", "#38BDF8"], "vec": [0.95, 0.92, 0.98, 0.96, 0.85, 0.90, 0.15, 0.94, 0.92, 0.95, 1.0, 0.96]},
+    {"id": "paper_swiss", "label": "Paper Swiss", "palette": ["#F8FAFC", "#0F172A", "#2563EB"], "vec": [0.98, 0.95, 0.99, 0.92, 0.88, 0.92, 0.10, 0.72, 0.96, 0.90, 1.0, 0.92]},
+    {"id": "carbon_amber", "label": "Carbon Amber", "palette": ["#111111", "#F5F5F4", "#F59E0B"], "vec": [0.92, 0.90, 0.94, 0.88, 0.80, 0.86, 0.25, 0.95, 0.88, 0.92, 0.95, 0.88]},
+    {"id": "indigo_studio", "label": "Indigo Studio", "palette": ["#1E1B4B", "#EEF2FF", "#A78BFA"], "vec": [0.89, 0.86, 0.92, 0.85, 0.78, 0.84, 0.30, 0.90, 0.85, 0.88, 0.90, 0.85]},
+    {"id": "kinetic_mono", "label": "Kinetic Mono", "palette": ["#09090B", "#FAFAFA", "#F43F5E"], "vec": [0.94, 0.91, 0.96, 0.90, 0.72, 0.80, 0.42, 0.92, 0.86, 0.94, 0.96, 0.90]},
+    {"id": "sage_editorial", "label": "Sage Editorial", "palette": ["#F4F5F0", "#1C2B22", "#059669"], "vec": [0.90, 0.88, 0.93, 0.95, 0.90, 0.94, 0.12, 0.84, 0.95, 0.86, 0.92, 0.94]},
+    {"id": "abyssal_cyan", "label": "Abyssal Cyan", "palette": ["#020617", "#E0F2FE", "#06B6D4"], "vec": [0.91, 0.89, 0.95, 0.87, 0.82, 0.85, 0.28, 0.91, 0.89, 0.93, 0.94, 0.89]},
+    {"id": "titanium_grid", "label": "Titanium Grid", "palette": ["#18181B", "#F4F4F5", "#22C55E"], "vec": [0.93, 0.90, 0.97, 0.91, 0.84, 0.89, 0.18, 0.93, 0.91, 0.91, 0.95, 0.93]},
+)
 
 
 def _is_local_origin(origin: Optional[str]) -> bool:
@@ -69,8 +79,8 @@ def _is_safe_bridge_url(url: str) -> bool:
     try:
         if ipaddress.ip_address(host).is_link_local:
             return False
-    except ValueError:
-        pass
+    except ValueError as exc:
+        _LOG.debug("Bridge host resolved as DNS name (%s): %s", host, exc)
     return True
 
 
@@ -748,46 +758,120 @@ def create_cockpit_app(
         finally:
             hub.unsubscribe(q)
 
-    async def post_approval_req(req: Any) -> JSONResponse:
+    async def _post_body(req: Any) -> Tuple[Optional[JSONResponse], Dict[str, Any]]:
         err = _auth_guard(req)
         if err is not None:
+            return err, {}
+        raw = await req.json()
+        return None, raw if isinstance(raw, dict) else {}
+
+    async def post_approval_req(req: Any) -> JSONResponse:
+        err, body = await _post_body(req)
+        if err is not None:
             return err
-        body = await req.json()
-        res = gate.request_approval(body.get("worker_id", "ui"), body.get("action_type", "action"), body.get("target", ""), body.get("summary", ""), repo_abs)
-        return JSONResponse(res)
+        return JSONResponse(gate.request_approval(body.get("worker_id", "ui"), body.get("action_type", "action"), body.get("target", ""), body.get("summary", ""), repo_abs))
 
     async def post_approval_decide(req: Any) -> JSONResponse:
-        err = _auth_guard(req)
+        err, body = await _post_body(req)
         if err is not None:
             return err
-        body = await req.json()
         aid = str(req.path_params.get("approval_id") or "")
-        res = gate.decide(aid, str(body.get("decision", "")), actor_role=str(body.get("actor_role", "")), actor_id=str(body.get("actor_id", "cockpit")))
-        return JSONResponse(res)
+        return JSONResponse(gate.decide(aid, str(body.get("decision", "")), actor_role=str(body.get("actor_role", "")), actor_id=str(body.get("actor_id", "cockpit"))))
 
     async def post_voice(req: Any) -> JSONResponse:
-        err = _auth_guard(req)
+        err, body = await _post_body(req)
         if err is not None:
             return err
-        body = await req.json()
-        res = OmniChannelJarvisBridge.route_voice_command(str(body.get("transcript") or ""), repo_abs, gate, hub)
-        return JSONResponse(res)
+        return JSONResponse(OmniChannelJarvisBridge.route_voice_command(str(body.get("transcript") or ""), repo_abs, gate, hub))
 
     async def post_home(req: Any) -> JSONResponse:
-        err = _auth_guard(req)
+        err, body = await _post_body(req)
         if err is not None:
             return err
-        body = await req.json()
-        res = OmniChannelJarvisBridge.execute_home_assistant_action(body.get("domain", ""), body.get("service", ""), body.get("entity_id", ""), approval_gate=gate, approval_id=body.get("approval_id"), repo_root=repo_abs)
-        return JSONResponse(res)
+        return JSONResponse(OmniChannelJarvisBridge.execute_home_assistant_action(body.get("domain", ""), body.get("service", ""), body.get("entity_id", ""), approval_gate=gate, approval_id=body.get("approval_id"), repo_root=repo_abs))
 
     async def post_video(req: Any) -> JSONResponse:
-        err = _auth_guard(req)
+        err, body = await _post_body(req)
         if err is not None:
             return err
-        body = await req.json()
         loop = asyncio.get_running_loop()
-        res = await loop.run_in_executor(executor, HyperFramesStudioBridge.render_html_video, str(body.get("project_dir") or ""), str(body.get("output_mp4") or ""), body.get("html_content"))
+        return JSONResponse(await loop.run_in_executor(executor, HyperFramesStudioBridge.render_html_video, str(body.get("project_dir") or ""), str(body.get("output_mp4") or ""), body.get("html_content")))
+
+    def _canary_status_payload() -> Dict[str, Any]:
+        from aleph_core.omniscient import get_omniscient_dir
+        from aleph_core.omniscient.council_taste_goodhart import CanaryControlPair, CrossDisciplinaryDesignTranslator, audit_canaries
+
+        can_p = os.path.join(get_omniscient_dir(), "canaries", "canary_kronos01_v4.json")
+        if not os.path.isfile(can_p):
+            return {"passed": True, "status": "NO_CANARY_FILE", "inversions": [], "integrity_failures": []}
+        raw = json.loads(Path(can_p).read_text(encoding="utf-8"))
+        cp = CanaryControlPair(**raw)
+        return audit_canaries([cp], lambda p: float(CrossDisciplinaryDesignTranslator.audit_artifact(p).get("score", 0.0)))
+
+    async def get_omniscient_status(_req: Any) -> JSONResponse:
+        from aleph_core.omniscient import get_omniscient_dir
+        from aleph_core.omniscient.council_taste_goodhart import SovereignTasteLearner
+        from aleph_core.omniscient.research_security import check_supply_chain_hygiene
+
+        omn_dir = get_omniscient_dir()
+        packs_dir = os.path.join(omn_dir, "packs")
+        packs = sorted(d.name for d in Path(packs_dir).iterdir() if d.is_dir()) if os.path.isdir(packs_dir) else []
+        learner = SovereignTasteLearner.load_state(os.path.join(omn_dir, "taste_profile.json"))
+        return JSONResponse({
+            "layer0_sha256": compute_boundary_manifest(repo_abs).get("root_sha256"),
+            "supply_chain": check_supply_chain_hygiene(),
+            "canary": _canary_status_payload(),
+            "taste_clicks": len(learner.clicks),
+            "packs_count": len(packs),
+            "packs": packs[:20],
+        })
+
+    async def get_taste_next_pair(req: Any) -> JSONResponse:
+        from aleph_core.omniscient import get_omniscient_dir
+        from aleph_core.omniscient.council_taste_goodhart import SovereignTasteLearner
+
+        ctx = str(req.query_params.get("context") or "AVANT_GARDE_SOTY").strip() or "AVANT_GARDE_SOTY"
+        learner = SovereignTasteLearner.load_state(os.path.join(get_omniscient_dir(), "taste_profile.json"))
+        vecs = [a["vec"] for a in _TASTE_ARCHETYPES]
+        i_a, i_b, mode, acq = learner.select_next_pair(vecs, context=ctx)
+        dpp_idx = learner.select_orthogonal_dpp(vecs, k=3)
+        if i_a >= len(_TASTE_ARCHETYPES) or i_b >= len(_TASTE_ARCHETYPES):
+            i_a, i_b = 0, 1
+        return JSONResponse({
+            "context": ctx,
+            "mode": mode,
+            "acquisition_score": acq,
+            "option_a": _TASTE_ARCHETYPES[i_a],
+            "option_b": _TASTE_ARCHETYPES[i_b],
+            "dpp_orthogonal_3": [_TASTE_ARCHETYPES[k] for k in dpp_idx if k < len(_TASTE_ARCHETYPES)],
+            "posterior": learner.posterior(ctx).__dict__,
+        })
+
+    async def post_taste_click(req: Any) -> JSONResponse:
+        err, body = await _post_body(req)
+        if err is not None:
+            return err
+        from aleph_core.omniscient import get_omniscient_dir
+        from aleph_core.omniscient.council_taste_goodhart import SovereignTasteLearner
+
+        omn_dir = get_omniscient_dir()
+        st_path = os.path.join(omn_dir, "taste_profile.json")
+        learner = SovereignTasteLearner.load_state(st_path)
+        ctx = str(body.get("context") or "AVANT_GARDE_SOTY").strip() or "AVANT_GARDE_SOTY"
+        by_id = {a["id"]: a["vec"] for a in _TASTE_ARCHETYPES}
+        xa = list(body.get("x_a") or by_id.get(str(body.get("id_a") or ""), _TASTE_ARCHETYPES[0]["vec"]))
+        xb = list(body.get("x_b") or by_id.get(str(body.get("id_b") or ""), _TASTE_ARCHETYPES[1]["vec"]))
+        choice = 0 if int(body.get("choice", 0)) == 0 else 1
+        post = learner.record_click(xa, xb, choice, context=ctx)
+        learner.save_state(st_path)
+        post_d = post.__dict__
+        hub.publish_event("taste.posterior", "taste_learner", post_d)
+        return JSONResponse({"ok": True, "posterior": post_d})
+
+    async def get_goodhart_status(_req: Any) -> JSONResponse:
+        res = _canary_status_payload()
+        if not res.get("passed", False):
+            hub.publish_event("goodhart.telemetry", "goodhart_sentinel", res)
         return JSONResponse(res)
 
     async def spa_index(_req: Any) -> Response:
@@ -808,6 +892,10 @@ def create_cockpit_app(
         Route("/api/voice/command", post_voice, methods=["POST"]),
         Route("/api/home/action", post_home, methods=["POST"]),
         Route("/api/video/render", post_video, methods=["POST"]),
+        Route("/api/omniscient/status", get_omniscient_status, methods=["GET"]),
+        Route("/api/taste/next-pair", get_taste_next_pair, methods=["GET"]),
+        Route("/api/taste/click", post_taste_click, methods=["POST"]),
+        Route("/api/goodhart/status", get_goodhart_status, methods=["GET"]),
         WebSocketRoute("/ws/live", ws_live),
     ]
     assets_dir = os.path.join(dist_dir, "assets")

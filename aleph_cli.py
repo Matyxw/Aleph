@@ -1993,6 +1993,77 @@ def cmd_voice(argv: Optional[List[str]] = None) -> int:
     return 0 if rep.get("ok") else 1
 
 
+def cmd_omniscient(argv: Optional[List[str]] = None) -> int:
+    """Subcomando thin lazy para Ronda 21 Omniscient Core, Canarios, Supply-Chain & Packs."""
+    import argparse
+    from aleph_core.omniscient import get_omniscient_dir
+    from aleph_core.omniscient.council_taste_goodhart import (
+        CanaryControlPair,
+        CrossDisciplinaryDesignTranslator,
+        SovereignTasteLearner,
+        audit_canaries,
+    )
+    from aleph_core.omniscient.research_security import (
+        SUPABASE_OMNISCIENT_SQL,
+        OmniscientCampaignRunner,
+        check_supply_chain_hygiene,
+        finalize_sqlite_for_readonly,
+    )
+
+    raw_args = list(sys.argv[2:] if argv is None else argv)
+    p = argparse.ArgumentParser(prog="aleph omniscient")
+    sub = p.add_subparsers(dest="subcmd", required=True)
+    sub.add_parser("status")
+    sub.add_parser("audit-canaries")
+    sub.add_parser("supply-chain-check")
+    sub.add_parser("schema")
+    pf = sub.add_parser("pack-finalize")
+    pf.add_argument("sqlite_path")
+    pq = sub.add_parser("pack-query")
+    pq.add_argument("domain_slug")
+    pq.add_argument("query")
+    ns = p.parse_args(raw_args)
+    repo_root = str(Path(__file__).resolve().parent)
+    omn_dir = get_omniscient_dir()
+
+    if ns.subcmd == "supply-chain-check":
+        res = check_supply_chain_hygiene()
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("clean") else 1
+    if ns.subcmd == "schema":
+        print(SUPABASE_OMNISCIENT_SQL)
+        return 0
+    if ns.subcmd == "audit-canaries":
+        can_p = os.path.join(omn_dir, "canaries", "canary_kronos01_v4.json")
+        if not os.path.isfile(can_p):
+            print(json.dumps({"passed": False, "error": "canary_not_found", "path": can_p}, indent=2))
+            return 1
+        cp = CanaryControlPair(**json.loads(Path(can_p).read_text(encoding="utf-8")))
+        res = audit_canaries([cp], lambda x: float(CrossDisciplinaryDesignTranslator.audit_artifact(x).get("score", 0.0)))
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("passed") else 1
+    if ns.subcmd == "pack-finalize":
+        res = finalize_sqlite_for_readonly(ns.sqlite_path)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("immutable_verified") else 1
+    if ns.subcmd == "pack-query":
+        rows = OmniscientCampaignRunner(repo_root).query_domain_pack(ns.domain_slug, ns.query)
+        print(json.dumps({"domain_slug": ns.domain_slug, "hits": rows}, indent=2, ensure_ascii=False))
+        return 0
+
+    packs_dir = os.path.join(omn_dir, "packs")
+    packs = sorted(d.name for d in Path(packs_dir).iterdir() if d.is_dir()) if os.path.isdir(packs_dir) else []
+    learner = SovereignTasteLearner.load_state(os.path.join(omn_dir, "taste_profile.json"))
+    print(json.dumps({
+        "omniscient_dir": omn_dir,
+        "supply_chain": check_supply_chain_hygiene(),
+        "packs_count": len(packs),
+        "packs": packs,
+        "taste_clicks": len(learner.clicks),
+    }, indent=2, ensure_ascii=False))
+    return 0
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "benchmark"
     if cmd == "seal-sync":
@@ -2133,6 +2204,8 @@ if __name__ == "__main__":
         sys.exit(cmd_video())
     elif cmd == "voice":
         sys.exit(cmd_voice())
+    elif cmd == "omniscient":
+        sys.exit(cmd_omniscient())
     else:
         active_cmds = (
             "seal-sync, bitacora-status, bitacora-search, bitacora-enforce, bitacora-learn, "
@@ -2141,7 +2214,7 @@ if __name__ == "__main__":
             "cleanliness, ab-eval, visual-audit, studio-status, fetch-hdri, encode-scroll, "
             "extract-dna, visual-evolve, ide-hook, wiki, bead, autoresearch, harness2, rlm, "
             "instinct, heartbeat, export-rl, lsp, llm-backends, cloud, rewind, sandbox, autonomic, "
-            "skills-audit, reach, forma, cockpit, video, voice"
+            "skills-audit, reach, forma, cockpit, video, voice, omniscient"
         )
         print(f"[ERROR] Unknown subcommand '{cmd}'. Active commands: {active_cmds}", file=sys.stderr)
         sys.exit(2)

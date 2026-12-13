@@ -132,10 +132,10 @@ class LiveLLMHarnessProposer:
                 parsed = json.loads(chunk)
                 if isinstance(parsed, dict):
                     return parsed
-            except json.JSONDecodeError:
-                pass
+            except json.JSONDecodeError as exc:
+                _LOG.debug("Full JSON parse fallback: %s", exc)
             idx = 0
-            while True:
+            for _step in range(max(1, len(chunk) + 1)):
                 brace_pos = chunk.find("{", idx)
                 if brace_pos < 0:
                     break
@@ -143,8 +143,8 @@ class LiveLLMHarnessProposer:
                     obj, _end = decoder.raw_decode(chunk[brace_pos:])
                     if isinstance(obj, dict):
                         return obj
-                except json.JSONDecodeError:
-                    pass
+                except json.JSONDecodeError as exc:
+                    _LOG.debug("Fragment JSON decode skipped at %d: %s", brace_pos, exc)
                 idx = brace_pos + 1
         return None
 

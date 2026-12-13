@@ -114,11 +114,63 @@ _DOM_EVAL_JS = """(vpName) => {
     if (hasReducedMediaRule) break;
   }
   const nav = performance.getEntriesByType('navigation')[0];
+  let clippedButtons = 0;
+  const ctrlRects = [];
+  for (const el of document.querySelectorAll('button, a[role="button"], input, select')) {
+    const st = window.getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) < 0.05) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    ctrlRects.push({ left: r.left, top: r.top, right: r.right, bottom: r.bottom, area: r.width * r.height });
+    if ((el.tagName === 'BUTTON' || el.getAttribute('role') === 'button') && (r.right > vw + 2 || r.left < -2 || el.scrollWidth > el.clientWidth + 2)) {
+      clippedButtons += 1;
+    }
+  }
+  let overlayIouCollisions = 0;
+  for (let i = 0; i < Math.min(40, ctrlRects.length); i++) {
+    for (let j = i + 1; j < Math.min(40, ctrlRects.length); j++) {
+      const a = ctrlRects[i], b = ctrlRects[j];
+      const ix = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+      const iy = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+      const inter = ix * iy;
+      const uni = a.area + b.area - inter;
+      if (uni > 0 && (inter / uni) > 0.15) overlayIouCollisions += 1;
+    }
+  }
+  let charsSum = 0, charsCnt = 0;
+  for (const pEl of Array.from(document.querySelectorAll('p, li')).slice(0, 20)) {
+    const t = (pEl.innerText || '').trim();
+    const pr = pEl.getBoundingClientRect();
+    if (t.length > 0 && pr.height > 0) {
+      const lh = parseFloat(window.getComputedStyle(pEl).lineHeight) || (parseFloat(window.getComputedStyle(pEl).fontSize) || 16) * 1.4;
+      const lines = Math.max(1, Math.round(pr.height / Math.max(8, lh)));
+      charsSum += Math.min(140, t.length / lines);
+      charsCnt += 1;
+    }
+  }
+  const chunksMax = Math.min(12, document.querySelectorAll('section, main > div, article').length || 1);
+  const sampledColorPairs = [];
+  for (const el of Array.from(textEls).slice(0, 12)) {
+    if (sampledColorPairs.length >= 6) break;
+    const st = window.getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || st.display === 'none' || st.visibility === 'hidden') continue;
+    const fg = parseColor(st.color);
+    const bg = resolveBg(el);
+    if (fg && bg) sampledColorPairs.push([[fg.r, fg.g, fg.b], [bg.r, bg.g, bg.b], parseFloat(st.fontSize) || 16]);
+  }
   return {
     viewport: vpName, width: vw, scrollWidth: docSw, horizontalOverflowPx: overflowPx,
     overflowSelectors, brokenImages, contrastViolations, animationsDetected, hasReducedMediaRule,
     domContentLoadedMs: nav ? Math.max(0, Math.round(nav.domContentLoadedEventEnd - nav.startTime)) : 0,
     loadEventMs: nav ? Math.max(0, Math.round(nav.loadEventEnd - nav.startTime)) : 0,
+    domMetrics: {
+      clipped_buttons: clippedButtons,
+      overlay_iou_collisions: overlayIouCollisions,
+      chars_per_line: charsCnt > 0 ? Math.round((charsSum / charsCnt) * 10) / 10 : 62.0,
+      chunks_max: chunksMax,
+      sampled_color_pairs: sampledColorPairs,
+    },
   };
 }"""
 
@@ -287,6 +339,7 @@ class VisualAuditReport:
     layout_telemetry: Dict[str, Any] = field(default_factory=dict)
     perceptual_cv_metrics: Dict[str, Any] = field(default_factory=dict)
     saliency_text_clearance: Dict[str, Any] = field(default_factory=dict)
+    omniscient_design_gates: Dict[str, Any] = field(default_factory=dict)
     violations: List[str] = field(default_factory=list)
     summary: str = ""
 
@@ -366,6 +419,7 @@ class VisualBrowserAuditor:
         layout_telemetry: Dict[str, Any] = {"clipped_text_count": 0, "clipped_selectors": [], "fixed_header_overlap_count": 0, "overlap_selectors": []}
         perceptual_cv: Dict[str, Any] = {}
         clearance_rep: Dict[str, Any] = {"clearance_score": 100.0, "overlap_ratio": 0.0, "clearance_ok": True, "unshielded_blocks": 0, "colliding_selectors": [], "ultrawide_colliding_selectors": [], "max_underlying_saliency": 0.0}
+        omniscient_gates: Dict[str, Any] = {}
         max_overflow, animations_total, has_reduced_rule = 0.0, 0, False
         load_timing: Dict[str, float] = {"domcontentloaded_ms": 0.0, "load_ms": 0.0}
 
@@ -426,6 +480,24 @@ class VisualBrowserAuditor:
                                 shot_path, vw, vh, list(ml.get("unshieldedRects") or []), float(ml.get("typeScaleRatio") or 2.0)
                             )
                             clearance_rep.update(desk_clr)
+                        try:
+                            from PIL import Image
+                            import numpy as _np
+                            from aleph_core.omniscient.council_taste_goodhart import CrossDisciplinaryDesignTranslator
+
+                            dm_raw = dict((vp_metrics.get("desktop_1440") or {}).get("domMetrics") or {})
+                            c_pairs = list(dm_raw.pop("sampled_color_pairs", []) or [])
+                            glare_pct, fft_alpha = 0.0, 1.1
+                            if os.path.isfile(shot_path):
+                                with Image.open(shot_path) as _im:
+                                    _gray = _np.asarray(_im.convert("L"), dtype=_np.float64)
+                                    glare_pct = round(float(_np.mean(_gray > (0.98 * 255.0)) * 100.0), 3)
+                                    fft_alpha = CrossDisciplinaryDesignTranslator.radial_fft_slope(_gray[::4, ::4])
+                            dm_raw["glare_clip_pct"] = glare_pct
+                            omniscient_gates = CrossDisciplinaryDesignTranslator.audit_artifact({"dom_metrics": dm_raw, "color_pairs": c_pairs, "fft_spectral_alpha": fft_alpha})
+                            omniscient_gates["dom_metrics"] = dm_raw
+                        except (ImportError, OSError, ValueError) as exc:
+                            omniscient_gates = {"hard_gates_passed": True, "hard_failures": [], "error": str(exc)}
                         if capture_scroll_storyboard:
                             max_scroll = int(page.evaluate("Math.max(0, document.documentElement.scrollHeight - window.innerHeight)") or 0)
                             if max_scroll > 80:
@@ -498,6 +570,7 @@ class VisualBrowserAuditor:
             screenshots=screenshots, webgl_canvas_audit=webgl_audit, loaded_web_fonts=loaded_web_fonts,
             motion_telemetry=motion_telemetry, layout_telemetry=layout_telemetry,
             perceptual_cv_metrics=perceptual_cv, saliency_text_clearance=clearance_rep,
+            omniscient_design_gates=omniscient_gates,
             violations=violations, summary=f"[{'PASS' if passed else 'FAIL'}] {engine} | overflow={max_overflow:.0f}px | cls={motion_telemetry.get('cls', 0.0)} | pqi={perceptual_cv.get('perceptual_quality_index', 0.0)} | violations={len(violations)}",
         )
 

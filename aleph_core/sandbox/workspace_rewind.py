@@ -55,10 +55,7 @@ def _sha256_file_bytes(path: str) -> Tuple[str, int]:
     h = hashlib.sha256()
     size = 0
     with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
+        for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
             size += len(chunk)
     return h.hexdigest(), size
@@ -502,12 +499,11 @@ class HeartbeatDaemonNotifier:
     ) -> List[Dict[str, Any]]:
         """Ejecuta el loop de heartbeat hasta `max_ticks` (o continuo si `max_ticks <= 0`)."""
         reports: List[Dict[str, Any]] = []
-        tick = 0
         sleep_s = max(0.0, float(interval_sec))
-        while True:
-            tick += 1
+        limit_ticks = max(1, int(max_ticks)) if max_ticks > 0 else 1000000
+        for _tick in range(limit_ticks):
             reports.append(self.check_and_notify(repo_root=repo_root, **heartbeat_kwargs))
-            if max_ticks > 0 and tick >= max_ticks:
+            if max_ticks > 0 and len(reports) >= max_ticks:
                 break
             if sleep_s > 0.0:
                 try:

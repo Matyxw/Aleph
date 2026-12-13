@@ -5,6 +5,7 @@ import datetime as _dt
 import json
 import logging
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -310,6 +311,28 @@ def run_autonomic_pulse(
             alerts = hb_res.setdefault("alerts", [])
             if isinstance(alerts, list):
                 alerts.append("P0_SKILLS_SUPPLY_CHAIN_CRITICAL")
+
+        omniscient_hyg: Dict[str, Any] = {"clean": True, "canary_passed": True}
+        try:
+            from aleph_core.omniscient.research_security import check_supply_chain_hygiene
+            from aleph_core.omniscient.council_taste_goodhart import CanaryControlPair, CrossDisciplinaryDesignTranslator, audit_canaries
+
+            sc_hyg = check_supply_chain_hygiene()
+            can_path = os.path.join(home_dir, ".aleph", "omniscient", "canaries", "canary_kronos01_v4.json")
+            can_ok = True
+            if os.path.isfile(can_path):
+                can_obj = CanaryControlPair(**json.loads(Path(can_path).read_text(encoding="utf-8")))
+                can_res = audit_canaries([can_obj], lambda p: float(CrossDisciplinaryDesignTranslator.audit_artifact(p).get("score", 0.0)))
+                can_ok = bool(can_res.get("passed", False))
+            omniscient_hyg = {"clean": bool(sc_hyg.get("clean")) and can_ok, "supply_chain": sc_hyg, "canary_passed": can_ok}
+        except Exception as exc:
+            _LOG.warning("omniscient_hygiene warning: %s", exc)
+            omniscient_hyg = {"clean": False, "error": str(exc)}
+        if not omniscient_hyg.get("clean", False):
+            hb_status = "ACTION_REQUIRED"
+            alerts = hb_res.setdefault("alerts", [])
+            if isinstance(alerts, list):
+                alerts.append("P0_OMNISCIENT_HYGIENE_BREACH")
         new_state = {
             "last_pulse_utc": _dt.datetime.fromtimestamp(now_ts, tz=_dt.timezone.utc).isoformat(),
             "last_pulse_epoch": now_ts,
@@ -336,6 +359,7 @@ def run_autonomic_pulse(
             "pruned": pruned,
             "docker_status": docker_status,
             "skills_supply_chain": skills_sc,
+            "omniscient_hygiene": omniscient_hyg,
             "state_path": state_path,
         }
     finally:
